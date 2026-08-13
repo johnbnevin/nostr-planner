@@ -338,6 +338,51 @@ export function setPrimaryRelay(url: string): void {
 
 // ── Pool management ─────────────────────────────────────────────────
 
+/** Timestamp of the last successful operation against the primary relay.
+ *  Used to detect a stale (half-open) WebSocket after device sleep. */
+let lastPrimaryOkAt = 0;
+
+/** Cooldown between forced pool recycles so a genuinely slow (but alive)
+ *  relay doesn't get its connection thrashed by overlapping timeouts. */
+const RECYCLE_COOLDOWN_MS = 10_000;
+let lastRecycleAt = 0;
+
+/** Consider the primary connection suspect if nothing has succeeded on it
+ *  for this long when the tab wakes from hidden → visible. */
+const STALE_CONNECTION_MS = 60_000;
+
+/**
+ * Force-close the pool so the next operation dials a fresh WebSocket.
+ *
+ * Why: after device sleep the TCP connection under NRelay1's WebSocket is
+ * often dead without the browser ever firing `close` (half-open socket).
+ * NRelay1 only reconnects on `close`, so every publish/query silently
+ * times out against a dead pipe while HTTP probes (fresh connections)
+ * succeed — the "online but nothing saves" state. Recycling on timeout
+ * breaks that loop. Rate-limited by RECYCLE_COOLDOWN_MS unless `force`.
+ */
+export function recyclePool(reason: string, force = false): void {
+  if (!pool) return;
+  const now = Date.now();
+  if (!force && now - lastRecycleAt < RECYCLE_COOLDOWN_MS) return;
+  lastRecycleAt = now;
+  log.warn(`recycling relay pool (${reason}) — next call dials fresh`);
+  pool.close().catch(() => {});
+  pool = null;
+}
+
+// On wake from hidden → visible, proactively drop a connection that hasn't
+// succeeded recently — device sleep very likely killed it. The outbox's own
+// visibilitychange handler fires a drain right after, which then dials fresh.
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (pool && Date.now() - lastPrimaryOkAt > STALE_CONNECTION_MS) {
+      recyclePool("woke with stale connection", true);
+    }
+  });
+}
+
 /**
  * Get or create the shared relay pool.
  *
@@ -530,6 +575,7 @@ export async function queryEvents(
         if (!controller.signal.aborted) {
           log.info(`relay query ✓ ${primaryRelay} ${events.length} event(s)`);
           recordSuccess(primaryRelay, Date.now() - startedAt);
+          lastPrimaryOkAt = Date.now();
           const verified = await verifyEventsBatched(events);
           log.debug(`query returned ${verified.length}/${events.length} events`, filter.kinds);
           succeeded = true;
@@ -538,6 +584,10 @@ export async function queryEvents(
         // Aborted (timeout) — fall through to the redundancy failover below.
         recordFailure(primaryRelay);
         log.warn("query timed out after", timeoutMs, "ms, kinds:", filter.kinds);
+        // A timeout with no recent success smells like a dead (half-open)
+        // socket left over from device sleep — drop it so the next call
+        // (including the fallback loop below) dials fresh.
+        recyclePool("query timeout");
       } catch (err) {
         recordFailure(primaryRelay);
         log.error("query failed:", err);
@@ -560,7 +610,9 @@ export async function queryEvents(
           const fbStarted = Date.now();
           try {
             log.info(`relay query (fallback) → ${fbUrl} kinds=${filter.kinds?.join(",") ?? "*"}`);
-            const fbEvents = await p.query([filter], { signal: fbCtrl.signal, relays: [fbUrl] });
+            // getPool() rather than the captured `p`: the primary timeout
+            // above may have recycled the pool, and a closed pool can't query.
+            const fbEvents = await getPool(relays).query([filter], { signal: fbCtrl.signal, relays: [fbUrl] });
             if (fbCtrl.signal.aborted) {
               recordFailure(fbUrl);
               log.debug(`relay query (fallback) ${fbUrl}: timed out, trying next`);
@@ -674,12 +726,28 @@ export async function publishToRelays(
       await p.event(event, { signal: controller.signal });
       log.info(`relay publish ✓ ${primaryRelay} kind=${event.kind}`);
       recordSuccess(primaryRelay, Date.now() - startedAt);
+      lastPrimaryOkAt = Date.now();
       // Queue for background redundancy publish. Never awaited — caller
       // returns immediately once primary has accepted the event.
       scheduleRedundancy(event);
       return;
     } catch (err) {
+      // OK-false "duplicate:" / "replaced:" means the relay already holds
+      // this event or a NEWER version of this replaceable event (strfry
+      // rejects stale replaceables this way). Either way there is nothing
+      // left to deliver — treating it as a failure would leave a superseded
+      // snapshot pointer stuck in the outbox retrying (amber pill) for 24h.
+      const okFalseReason = extractPublishReason(err);
+      if (/^(duplicate|replaced)\s*:/i.test(okFalseReason)) {
+        log.info(`relay publish ✓ ${primaryRelay} kind=${event.kind} (relay: ${okFalseReason})`);
+        recordSuccess(primaryRelay, Date.now() - startedAt);
+        lastPrimaryOkAt = Date.now();
+        return;
+      }
       recordFailure(primaryRelay);
+      // A timed-out publish is the classic symptom of a half-open socket
+      // after device sleep — recycle so the retry below dials fresh.
+      if (controller.signal.aborted) recyclePool("publish timeout");
       if (attempt < MAX_RETRIES) {
         const delay = RETRY_DELAY_MS * (attempt + 1);
         log.warn(`publish attempt ${attempt + 1}/${MAX_RETRIES + 1} failed, retrying in ${delay}ms...`);

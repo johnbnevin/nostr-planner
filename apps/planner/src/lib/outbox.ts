@@ -125,6 +125,19 @@ async function deleteEntry(key: string): Promise<void> {
   }
 }
 
+/** Replaceable-event address (`kind:pubkey:d`) or null for regular events.
+ *  Two queued events with the same address are versions of the SAME record —
+ *  only the newest is worth delivering; the relay rejects the rest as
+ *  "replaced" anyway. */
+function replaceableAddress(event: NostrEvent): string | null {
+  const k = event.kind;
+  const isParameterized = k >= 30000 && k < 40000;
+  const isReplaceable = k === 0 || k === 3 || (k >= 10000 && k < 20000);
+  if (!isParameterized && !isReplaceable) return null;
+  const d = isParameterized ? (event.tags.find((t) => t[0] === "d")?.[1] ?? "") : "";
+  return `${k}:${event.pubkey}:${d}`;
+}
+
 /** Enqueue a failed publish for later retry. */
 export async function enqueueOutbox(
   pubkey: string,
@@ -137,6 +150,29 @@ export async function enqueueOutbox(
   }
   const now = Date.now();
   const key = entryKey(pubkey, event.id);
+
+  // Supersede: a replaceable event obsoletes any older queued version of
+  // the same address (e.g. two backup snapshot pointers). Keeping the old
+  // one would waste retries on an event the relay will reject as stale.
+  const addr = replaceableAddress(event);
+  if (addr) {
+    const existing = [
+      ...(await listEntries(pubkey)),
+      ...memoryQueue.filter((e) => e.pubkey === pubkey),
+    ];
+    for (const old of existing) {
+      if (replaceableAddress(old.event) !== addr) continue;
+      if (old.event.created_at > event.created_at) {
+        // Queue already holds a NEWER version — this one is the stale copy.
+        log.info(`skipping enqueue of superseded kind=${event.kind} id=${event.id.slice(0, 8)}`);
+        return;
+      }
+      log.info(`dropping superseded outbox entry kind=${old.event.kind} id=${old.event.id?.slice(0, 8)}`);
+      await deleteEntry(old.key);
+      const memIdx = memoryQueue.findIndex((e) => e.key === old.key);
+      if (memIdx >= 0) memoryQueue.splice(memIdx, 1);
+    }
+  }
   try {
     await putEntry({
       key,

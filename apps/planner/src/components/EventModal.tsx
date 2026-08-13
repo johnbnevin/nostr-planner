@@ -263,17 +263,50 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
 
       if (isSeriesEdit && applyToSeries) {
         // Propagate shared fields (title, location, link, hashtags, calendars,
-        // notify, description) to every instance. Each instance keeps its own
-        // start/end dates and its own d-tag so sync/deletions still line up.
+        // notify, description) to every instance, and SHIFT every instance's
+        // start/end by the same delta the user applied to this one — moving
+        // 9:00 → 9:30 moves the whole series to 9:30, each instance keeping
+        // its own day (Google Calendar "all events" semantics). A duration
+        // change propagates the same way. Each instance keeps its own d-tag
+        // so sync/deletions still line up.
         const siblings = getSeriesEvents(event!.seriesId!);
         setSaveProgress({ current: 0, total: siblings.length });
         const BATCH_SIZE = 5;
+
+        const newStart = new Date(
+          allDay ? `${startDate}T00:00:00` : `${startDate}T${startTime || "00:00"}`
+        );
+        const deltaMs = newStart.getTime() - event!.start.getTime();
+        const newEnd = endDate
+          ? allDay
+            ? new Date(`${endDate}T00:00:00`)
+            : endTime
+              ? new Date(`${endDate}T${endTime}`)
+              : undefined
+          : undefined;
+        // Duration from the form, applied to every instance. Null when the
+        // form has no end — then each instance's own end just shifts along.
+        const durationMs = newEnd ? newEnd.getTime() - newStart.getTime() : null;
+
         const updated: Array<{
           unsigned: { kind: number; created_at: number; tags: string[][]; content: string };
           optimistic: CalendarEvent;
         }> = [];
 
         for (const sib of siblings) {
+          const sibStart = new Date(sib.start.getTime() + deltaMs);
+          const sibEnd = durationMs !== null
+            ? new Date(sibStart.getTime() + durationMs)
+            : sib.end
+              ? new Date(sib.end.getTime() + deltaMs)
+              : undefined;
+          // The recurrence metadata lives in ONE instance's content (the
+          // series head). Overwriting it with the plain description would
+          // orphan the series — preserve each instance's own metadata.
+          const sibContent = sib.recurrence
+            ? JSON.stringify({ description: description || undefined, recurrence: sib.recurrence })
+            : description;
+
           let kind: number;
           let tags: string[][];
           if (sib.allDay) {
@@ -281,8 +314,8 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
             tags = buildDateEventTags({
               dTag: sib.dTag,
               title: title.trim(),
-              startDate: format(sib.start, "yyyy-MM-dd"),
-              endDate: sib.end ? format(sib.end, "yyyy-MM-dd") : undefined,
+              startDate: format(sibStart, "yyyy-MM-dd"),
+              endDate: sibEnd ? format(sibEnd, "yyyy-MM-dd") : undefined,
               location: location || undefined,
               link: safeLink || undefined,
               hashtags: hashtags.length > 0 ? hashtags : undefined,
@@ -292,8 +325,8 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
             });
           } else {
             kind = KIND_TIME_EVENT;
-            const startUnix = Math.floor(sib.start.getTime() / 1000);
-            const endUnix = sib.end ? Math.floor(sib.end.getTime() / 1000) : undefined;
+            const startUnix = Math.floor(sibStart.getTime() / 1000);
+            const endUnix = sibEnd ? Math.floor(sibEnd.getTime() / 1000) : undefined;
             tags = buildTimeEventTags({
               dTag: sib.dTag,
               title: title.trim(),
@@ -310,11 +343,13 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
           }
 
           updated.push({
-            unsigned: { kind, created_at: Math.floor(Date.now() / 1000), tags, content: description },
+            unsigned: { kind, created_at: Math.floor(Date.now() / 1000), tags, content: sibContent },
             optimistic: {
               ...sib,
               title: title.trim(),
-              content: description,
+              content: sibContent,
+              start: sibStart,
+              end: sibEnd,
               location: location || undefined,
               link: safeLink || undefined,
               hashtags,
@@ -333,7 +368,11 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
           await Promise.all(batch.map((u) => publishOne(u.unsigned)));
           setSaveProgress({ current: Math.min(b + BATCH_SIZE, updated.length), total: updated.length });
         }
-      } else if (recurring) {
+      } else if (recurring && !isSeriesEdit) {
+        // Generating instances is for NEW series (or extending one) only.
+        // An edit of an existing series instance must never fall in here:
+        // it would regenerate `count` instances with fresh d-tags on top of
+        // the ones already on the calendar — duplicating the whole series.
         // Use existing seriesId when extending, or create a new one
         const seriesId = extendSeries?.seriesId || generateDTag();
 
@@ -456,6 +495,9 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
             hashtags: hashtags.length > 0 ? hashtags : undefined,
             calendarRefs:
               selectedCalendars.length > 0 ? selectedCalendars : undefined,
+            // Editing one instance of a series must not strip its series
+            // membership — otherwise later "apply to all" edits skip it.
+            seriesId: event?.seriesId,
             notify,
           });
         } else {
@@ -481,6 +523,7 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
             hashtags: hashtags.length > 0 ? hashtags : undefined,
             calendarRefs:
               selectedCalendars.length > 0 ? selectedCalendars : undefined,
+            seriesId: event?.seriesId,
             notify,
           });
         }
@@ -509,6 +552,8 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
           link: safeLink || undefined,
           hashtags,
           calendarRefs: selectedCalendars,
+          seriesId: event?.seriesId,
+          recurrence: event?.recurrence,
           notify,
           tags,
           createdAt: Math.floor(Date.now() / 1000),
@@ -865,7 +910,17 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
             </div>
           </div>
 
-          {/* Recurrence */}
+          {/* Recurrence — hidden when editing an instance of an existing
+              series: regeneration would duplicate the series, and extending
+              has its own dedicated flow ("Extend series"). */}
+          {isSeriesEdit ? (
+            <div className="border border-gray-200 rounded-lg p-3 flex items-center gap-2">
+              <Repeat className="w-4 h-4 text-gray-500" />
+              <span className="text-sm text-gray-600">
+                Part of a recurring series ({getSeriesEvents(event!.seriesId!).length} events)
+              </span>
+            </div>
+          ) : (
           <div className="border border-gray-200 rounded-lg p-3">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -913,6 +968,7 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
               </div>
             )}
           </div>
+          )}
 
           {/* Calendar assignment */}
           {calendars.length > 0 && (
@@ -1019,7 +1075,7 @@ export function EventModal({ event, prefillDate, prefillEvent, extendSeries, onC
               />
               <label htmlFor="apply-to-series" className="text-sm text-primary-800 cursor-pointer flex-1">
                 Apply these changes to all {getSeriesEvents(event!.seriesId!).length} events in the series
-                <p className="text-xs text-primary-700/80">Dates stay the same on each instance; title, tags, location, calendars, etc. all update.</p>
+                <p className="text-xs text-primary-700/80">Time and detail changes apply to every event; each one keeps its own day in the series.</p>
               </label>
             </div>
           )}

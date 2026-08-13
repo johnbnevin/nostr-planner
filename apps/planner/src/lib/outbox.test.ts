@@ -106,6 +106,49 @@ describe("outbox in-memory fallback (no IndexedDB)", () => {
     expect(getOutboxDepth()).toBeGreaterThanOrEqual(1);
   });
 
+  it("newer replaceable event supersedes an older queued one at the same address", async () => {
+    const older: NostrEvent = {
+      ...makeEvent("j".repeat(64), 30078),
+      created_at: 1000,
+      tags: [["d", "nostr-planner-backup"]],
+    };
+    const newer: NostrEvent = {
+      ...makeEvent("k".repeat(64), 30078),
+      created_at: 2000,
+      tags: [["d", "nostr-planner-backup"]],
+    };
+    await enqueueOutbox(PK, older, new Error("x"));
+    await enqueueOutbox(PK, newer, new Error("x"));
+    expect(await countPending(PK)).toBe(1);
+    // And enqueueing the stale one again must not resurrect it.
+    await enqueueOutbox(PK, older, new Error("x"));
+    expect(await countPending(PK)).toBe(1);
+  });
+
+  it("replaceable events with different d tags do not supersede each other", async () => {
+    const a: NostrEvent = {
+      ...makeEvent("l".repeat(64), 30078),
+      created_at: 1000,
+      tags: [["d", "one"]],
+    };
+    const b: NostrEvent = {
+      ...makeEvent("m".repeat(64), 30078),
+      created_at: 2000,
+      tags: [["d", "two"]],
+    };
+    await enqueueOutbox(PK, a, new Error("x"));
+    await enqueueOutbox(PK, b, new Error("x"));
+    expect(await countPending(PK)).toBe(2);
+  });
+
+  it("regular (non-replaceable) events never supersede", async () => {
+    const a = { ...makeEvent("n".repeat(64), 1), created_at: 1000 };
+    const b = { ...makeEvent("o".repeat(64), 1), created_at: 2000 };
+    await enqueueOutbox(PK, a, new Error("x"));
+    await enqueueOutbox(PK, b, new Error("x"));
+    expect(await countPending(PK)).toBe(2);
+  });
+
   it("onOutboxChange listener receives debounced depth updates", async () => {
     const handler = vi.fn();
     const off = onOutboxChange(handler);
