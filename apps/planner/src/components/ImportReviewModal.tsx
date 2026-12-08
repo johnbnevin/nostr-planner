@@ -1,44 +1,36 @@
 import { useRef, useState, useMemo } from "react";
 import { useModalA11y } from "../hooks/useModalA11y";
-import { X, Upload, AlertTriangle, Check, Merge, Replace, Shield } from "lucide-react";
+import { X, Upload, AlertTriangle, Check, Merge, Replace, Shield, CalendarDays } from "lucide-react";
 import { useNostr } from "../contexts/NostrContext";
 import { useCalendar } from "../contexts/CalendarContext";
-import { useSettings } from "../contexts/SettingsContext";
 import {
   KIND_DATE_EVENT,
   KIND_TIME_EVENT,
   buildDateEventTags,
   buildTimeEventTags,
   generateDTag,
-  advanceDate,
   type CalendarEvent,
+  type RecurrenceRule,
 } from "../lib/nostr";
-import { encryptEvent } from "../lib/crypto";
-import { format } from "date-fns";
+import { expandInWindow } from "../lib/recurrence";
+import { addDays, format } from "date-fns";
 import type { ParsedIcalEvent } from "../lib/ical";
 
 type ImportMode = "merge" | "replace";
 type ImportPhase = "review" | "importing" | "done";
 
-/** Expand a parsed event into individual occurrence (start,end) pairs.
- *  Non-recurring events yield exactly one. Honors INTERVAL and UNTIL, and
- *  advances `end` alongside `start` so durations stay wall-clock-correct
- *  across DST. Capped to keep a pathological rule from flooding the relay. */
-function expandOccurrences(evt: ParsedIcalEvent): { start: Date; end?: Date }[] {
-  if (!evt.recurrence) return [{ start: evt.start, end: evt.end }];
-  const { freq, count, interval = 1, until } = evt.recurrence;
-  const MAX = 365;
-  const safe = Math.min(count, MAX);
-  const untilMs = until ? until * 1000 : null;
-  const out: { start: Date; end?: Date }[] = [];
-  for (let i = 0; i < safe; i++) {
-    const step = i * interval;
-    const start = advanceDate(evt.start, freq, step);
-    if (untilMs !== null && start.getTime() > untilMs) break;
-    const end = evt.end ? advanceDate(evt.end, freq, step) : undefined;
-    out.push({ start, end });
-  }
-  return out.length > 0 ? out : [{ start: evt.start, end: evt.end }];
+/** Occurrences are materialized over this window. Past year for history, two
+ *  years ahead so recurring imports keep working without being re-run. */
+const IMPORT_WINDOW_PAST_DAYS = 365;
+const IMPORT_WINDOW_FUTURE_DAYS = 730;
+/** Safety cap per event, matching the subscription expander. */
+const MAX_INSTANCES_PER_EVENT = 750;
+
+/** A parsed event plus its index in the original file, so a selection made in
+ *  one mode survives switching to the other. */
+interface IndexedEvent {
+  evt: ParsedIcalEvent;
+  index: number;
 }
 
 interface ImportReviewModalProps {
@@ -61,33 +53,98 @@ function matchesExisting(parsed: ParsedIcalEvent, existing: CalendarEvent): bool
 }
 
 export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: ImportReviewModalProps) {
-  const { pubkey, signEvent, publishEvent, signer } = useNostr();
+  const { pubkey } = useNostr();
   const panelRef = useRef<HTMLDivElement>(null);
   useModalA11y(panelRef, onClose);
-  const { events, deleteEvent, forceFullRefresh } = useCalendar();
-  const { shouldEncrypt } = useSettings();
+  const { events, deleteEvent, calendars, addEventsBulk } = useCalendar();
 
   const [mode, setMode] = useState<ImportMode>("merge");
   const [phase, setPhase] = useState<ImportPhase>("review");
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
-  const [result, setResult] = useState<{ imported: number; deleted: number } | null>(null);
+  const [result, setResult] = useState<{ imported: number; instances: number; deleted: number } | null>(null);
+  // Target calendar. Defaults to the first calendar; imports used to create
+  // calendar-less orphans that per-calendar delete/export could never reach.
+  const [targetCalendarId, setTargetCalendarId] = useState<string>(calendars[0]?.dTag ?? "");
+  // Selection is keyed by the index into `parsed`, so ticks survive a
+  // merge/replace toggle and duplicate detection doesn't reset them.
+  const [selected, setSelected] = useState<Set<number>>(
+    () => new Set(parsed.map((_, i) => i))
+  );
 
   const analysis = useMemo(() => {
-    const duplicates: { parsed: ParsedIcalEvent; existing: CalendarEvent }[] = [];
-    const newEvents: ParsedIcalEvent[] = [];
+    const duplicates: IndexedEvent[] = [];
+    const newEvents: IndexedEvent[] = [];
 
-    for (const p of parsed) {
+    parsed.forEach((p, index) => {
       const match = events.find((e) => matchesExisting(p, e));
-      if (match) {
-        duplicates.push({ parsed: p, existing: match });
-      } else {
-        newEvents.push(p);
-      }
-    }
+      if (match) duplicates.push({ evt: p, index });
+      else newEvents.push({ evt: p, index });
+    });
 
     return { duplicates, newEvents };
   }, [parsed, events]);
+
+  const visible: IndexedEvent[] = useMemo(() => {
+    if (mode === "merge") return analysis.newEvents;
+    return parsed.map((evt, index) => ({ evt, index }));
+  }, [mode, analysis.newEvents, parsed]);
+
+  const chosen = useMemo(
+    () => visible.filter(({ index }) => selected.has(index)),
+    [visible, selected]
+  );
+
+  const toggleSelected = (index: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  const selectAll = () => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const { index } of visible) next.add(index);
+      return next;
+    });
+  };
+
+  const selectNone = () => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const { index } of visible) next.delete(index);
+      return next;
+    });
+  };
+
+  /** Expand one parsed event into concrete instances inside the import window. */
+  const expandEvent = (evt: ParsedIcalEvent) => {
+    // A one-off event is imported verbatim, whenever it falls — only recurring
+    // series need a bounded window.
+    if (!evt.rruleRaw) {
+      return evt.start ? [{ start: evt.start, end: evt.end }] : [];
+    }
+    const now = new Date();
+    // COUNT/UNTIL rules describe a finite series: materialize it from its
+    // start. Unbounded rules get the rolling window so a "since 2009" feed
+    // can't generate thousands of instances.
+    const bounded = /(?:^|;)(?:COUNT|UNTIL)=/i.test(evt.rruleRaw);
+    return expandInWindow(
+      {
+        start: evt.start,
+        end: evt.end,
+        allDay: evt.allDay,
+        rruleRaw: evt.rruleRaw,
+        exdates: evt.exdates,
+      },
+      bounded ? evt.start : addDays(now, -IMPORT_WINDOW_PAST_DAYS),
+      addDays(now, IMPORT_WINDOW_FUTURE_DAYS),
+      MAX_INSTANCES_PER_EVENT
+    );
+  };
 
   const handleImport = async () => {
     if (!pubkey) return;
@@ -98,8 +155,14 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
       let deleted = 0;
 
       if (mode === "replace") {
-        setProgress(`Deleting ${events.length} existing event(s)...`);
-        for (const evt of events) {
+        // Scope deletion to the target calendar so replacing an import can't
+        // wipe calendars the user never touched. With no target calendar
+        // (first-run, no calendars yet) every event is in scope, as before.
+        const toDelete = targetCalendarId
+          ? events.filter((e) => e.calendarRefs.includes(targetCalendarId))
+          : events;
+        setProgress(`Removing ${toDelete.length} existing event(s)...`);
+        for (const evt of toDelete) {
           try {
             await deleteEvent(evt);
             deleted++;
@@ -109,19 +172,23 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
         }
       }
 
-      const toImport = mode === "merge" ? analysis.newEvents : parsed;
-      let imported = 0;
+      const calendarRefs = targetCalendarId ? [targetCalendarId] : [];
+      const nowSec = Math.floor(Date.now() / 1000);
+      const built: CalendarEvent[] = [];
+      let instanceCount = 0;
 
-      for (let i = 0; i < toImport.length; i++) {
-        const evt = toImport[i];
-        setProgress(`Publishing event ${i + 1}/${toImport.length}: ${evt.title}`);
+      for (const { evt } of chosen) {
+        setProgress(`Preparing ${evt.title}...`);
+        const occurrences = expandEvent(evt);
+        if (occurrences.length === 0) continue;
 
-        // Materialize recurring events into individual instances (the app
-        // stores recurring series as real per-occurrence events, not a single
-        // rrule-bearing event). Non-recurring events yield a single instance.
-        const occurrences = expandOccurrences(evt);
-        // A shared series id links the instances so series edit/delete works.
+        // Recurring series keep a shared id so series edit/delete works, and
+        // the rule lives on the first instance exactly like EventModal does.
         const seriesId = occurrences.length > 1 ? generateDTag() : undefined;
+
+        const recurrence: RecurrenceRule | undefined = seriesId && evt.recurrence
+          ? { ...evt.recurrence, count: occurrences.length }
+          : undefined;
 
         for (let j = 0; j < occurrences.length; j++) {
           const occ = occurrences[j];
@@ -139,6 +206,7 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
               location: evt.location,
               link: evt.link,
               hashtags: evt.hashtags.length > 0 ? evt.hashtags : undefined,
+              calendarRefs: calendarRefs.length > 0 ? calendarRefs : undefined,
               seriesId,
             });
           } else {
@@ -152,45 +220,47 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
               location: evt.location,
               link: evt.link,
               hashtags: evt.hashtags.length > 0 ? evt.hashtags : undefined,
+              calendarRefs: calendarRefs.length > 0 ? calendarRefs : undefined,
               seriesId,
             });
           }
 
-          // Store the recurrence rule in the first instance's content so the
-          // series is recognized (matches how the in-app editor saves it).
-          const content =
-            seriesId && j === 0
-              ? JSON.stringify({ description: evt.description || undefined, recurrence: evt.recurrence })
-              : evt.description || "";
+          const content = seriesId && j === 0
+            ? JSON.stringify({ description: evt.description || undefined, recurrence })
+            : evt.description || "";
 
-          const unsigned = {
+          built.push({
+            id: dTag,
+            pubkey,
             kind,
-            created_at: Math.floor(Date.now() / 1000),
-            tags,
+            dTag,
+            title: evt.title,
             content,
-          };
-
-          if (shouldEncrypt([]) && pubkey) {
-            const evtDTag = unsigned.tags.find((t: string[]) => t[0] === "d")?.[1] || "";
-            const encrypted = await encryptEvent(
-              pubkey, unsigned.kind, evtDTag, unsigned.tags, unsigned.content, signer!
-            );
-            const signed = await signEvent({
-              ...unsigned,
-              tags: encrypted.tags,
-              content: encrypted.content,
-            });
-            await publishEvent(signed);
-          } else {
-            const signed = await signEvent(unsigned);
-            await publishEvent(signed);
-          }
-          imported++;
+            start: occ.start,
+            end: occ.end,
+            allDay: evt.allDay,
+            location: evt.location,
+            link: evt.link,
+            hashtags: evt.hashtags,
+            recurrence: seriesId && j === 0 ? recurrence : undefined,
+            seriesId,
+            calendarRefs,
+            tags,
+            createdAt: nowSec,
+            updatedAt: Date.now(),
+          });
+          instanceCount++;
         }
       }
 
-      await forceFullRefresh();
-      setResult({ imported, deleted });
+      setProgress(`Saving ${built.length} event(s)...`);
+      // This is the fix for imports that "imported" but never appeared: state
+      // is updated synchronously here, so the calendar renders immediately and
+      // the Blossom autosave persists it. Nothing is published for a private
+      // calendar — matching every other private write path in the app.
+      await addEventsBulk(built);
+
+      setResult({ imported: chosen.length, instances: instanceCount, deleted });
       setPhase("done");
     } catch (err) {
       setError(`Import failed: ${err}`);
@@ -200,7 +270,10 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
 
   const mergeNewCount = analysis.newEvents.length;
   const mergeDupCount = analysis.duplicates.length;
-  const replaceDeleteCount = events.length;
+  const replaceDeleteCount = targetCalendarId
+    ? events.filter((e) => e.calendarRefs.includes(targetCalendarId)).length
+    : events.length;
+  const allVisibleSelected = visible.length > 0 && visible.every(({ index }) => selected.has(index));
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4">
@@ -236,6 +309,31 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
 
           {phase === "review" && (
             <>
+              {/* Target calendar */}
+              {calendars.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-gray-500 uppercase tracking-wider">
+                    <CalendarDays className="w-3.5 h-3.5" />
+                    Add to calendar
+                  </label>
+                  <select
+                    value={targetCalendarId}
+                    onChange={(e) => setTargetCalendarId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-primary-500"
+                  >
+                    {calendars.map((cal) => (
+                      <option key={cal.dTag} value={cal.dTag}>
+                        {cal.title}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-gray-400">
+                    Private calendars stay on this device's encrypted backup. Only
+                    a calendar you have marked public (or shared) publishes to relays.
+                  </p>
+                </div>
+              )}
+
               {/* Mode selector */}
               <div className="space-y-2">
                 <button
@@ -252,12 +350,12 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
                   <div>
                     <div className="font-medium text-sm">Merge with existing</div>
                     <div className="text-xs text-gray-500 mt-0.5">
-                      Add new events, skip duplicates. Your existing events stay untouched.
+                      Add events, skip ones you already have. Nothing existing is touched.
                     </div>
                     {mode === "merge" && (
                       <div className="mt-2 text-xs space-y-0.5">
                         <div className="text-primary-700 font-medium">
-                          {mergeNewCount} new event{mergeNewCount !== 1 ? "s" : ""} to add
+                          {mergeNewCount} new event{mergeNewCount !== 1 ? "s" : ""} available
                         </div>
                         {mergeDupCount > 0 && (
                           <div className="text-amber-600">
@@ -283,7 +381,7 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
                   <div>
                     <div className="font-medium text-sm">Replace existing</div>
                     <div className="text-xs text-gray-500 mt-0.5">
-                      Delete all existing events, then import everything from the file.
+                      Delete current events{targetCalendarId ? " in this calendar" : ""}, then import the selection.
                     </div>
                     {mode === "replace" && replaceDeleteCount > 0 && (
                       <div className="mt-2 flex items-center gap-1.5 text-xs text-red-600 font-medium">
@@ -295,32 +393,65 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
                 </button>
               </div>
 
-              {/* Event preview list */}
+              {/* Event selection */}
               <div>
-                <div className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
-                  {mode === "merge" ? "Events to import" : "All events in file"}
+                <div className="flex items-center justify-between mb-2">
+                  <div className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
+                    {mode === "merge" ? "Events to import" : "All events in file"}
+                  </div>
+                  {visible.length > 0 && (
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-gray-400">
+                        {chosen.length} of {visible.length} selected
+                      </span>
+                      <button
+                        onClick={allVisibleSelected ? selectNone : selectAll}
+                        className="text-primary-600 hover:text-primary-700 font-medium"
+                      >
+                        {allVisibleSelected ? "None" : "All"}
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div className="border border-gray-200 rounded-lg divide-y divide-gray-100 max-h-48 overflow-y-auto">
-                  {(mode === "merge" ? analysis.newEvents : parsed).length === 0 ? (
+                <div className="border border-gray-200 rounded-lg divide-y divide-gray-100 max-h-56 overflow-y-auto">
+                  {visible.length === 0 ? (
                     <div className="p-3 text-sm text-gray-400 text-center">
                       No new events to import — all are duplicates
                     </div>
                   ) : (
-                    (mode === "merge" ? analysis.newEvents : parsed).map((evt, i) => (
-                      <div key={i} className="px-3 py-2 flex items-center gap-2">
-                        <div className="flex-1 min-w-0">
-                          <div className="text-sm font-medium text-gray-900 truncate">{evt.title}</div>
-                          <div className="text-xs text-gray-500">
-                            {evt.allDay
-                              ? format(evt.start, "MMM d, yyyy")
-                              : format(evt.start, "MMM d, yyyy h:mm a")}
+                    visible.map(({ evt, index }) => {
+                      const checked = selected.has(index);
+                      const recurring = Boolean(evt.rruleRaw);
+                      return (
+                        <label
+                          key={index}
+                          className="px-3 py-2 flex items-center gap-2 cursor-pointer hover:bg-gray-50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSelected(index)}
+                            className="w-4 h-4 rounded flex-shrink-0"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className={`text-sm truncate ${checked ? "text-gray-900" : "text-gray-400"}`}>
+                              {evt.title}
+                              {recurring && (
+                                <span className="ml-1.5 text-[10px] text-gray-400">repeats</span>
+                              )}
+                            </div>
+                            <div className="text-xs text-gray-500">
+                              {evt.allDay
+                                ? format(evt.start, "MMM d, yyyy")
+                                : format(evt.start, "MMM d, yyyy h:mm a")}
+                            </div>
                           </div>
-                        </div>
-                        {evt.location && (
-                          <span className="text-xs text-gray-400 truncate max-w-[120px]">{evt.location}</span>
-                        )}
-                      </div>
-                    ))
+                          {evt.location && (
+                            <span className="text-xs text-gray-400 truncate max-w-[120px]">{evt.location}</span>
+                          )}
+                        </label>
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -329,17 +460,17 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
               {mode === "merge" && mergeDupCount > 0 && (
                 <div>
                   <div className="text-xs font-semibold text-amber-600 uppercase tracking-wider mb-2">
-                    Duplicates (will skip)
+                    Already in your calendar (will skip)
                   </div>
                   <div className="border border-amber-200 rounded-lg divide-y divide-amber-100 max-h-32 overflow-y-auto bg-amber-50/50">
-                    {analysis.duplicates.map((dup, i) => (
-                      <div key={i} className="px-3 py-2 flex items-center gap-2">
+                    {analysis.duplicates.map(({ evt, index }) => (
+                      <div key={index} className="px-3 py-2 flex items-center gap-2">
                         <div className="flex-1 min-w-0">
-                          <div className="text-sm text-amber-800 truncate">{dup.parsed.title}</div>
+                          <div className="text-sm text-amber-800 truncate">{evt.title}</div>
                           <div className="text-xs text-amber-600">
-                            {dup.parsed.allDay
-                              ? format(dup.parsed.start, "MMM d, yyyy")
-                              : format(dup.parsed.start, "MMM d, yyyy h:mm a")}
+                            {evt.allDay
+                              ? format(evt.start, "MMM d, yyyy")
+                              : format(evt.start, "MMM d, yyyy h:mm a")}
                           </div>
                         </div>
                       </div>
@@ -369,9 +500,16 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
               <div className="flex items-start gap-2 p-3 bg-emerald-50 border-2 border-emerald-300 rounded-lg">
                 <Check className="w-5 h-5 text-emerald-600 mt-0.5 flex-shrink-0" />
                 <div className="text-sm font-medium text-emerald-800">
-                  Import complete!
-                  {result.deleted > 0 && ` Deleted ${result.deleted} old event${result.deleted !== 1 ? "s" : ""}.`}
-                  {" "}Imported {result.imported} event{result.imported !== 1 ? "s" : ""}.
+                  Import complete.
+                  {result.deleted > 0 && ` Removed ${result.deleted} old event${result.deleted !== 1 ? "s" : ""}.`}
+                  {" "}Added {result.instances} event{result.instances !== 1 ? "s" : ""} to your calendar.
+                  {result.instances !== result.imported && (
+                    <span className="block text-xs font-normal text-emerald-700 mt-1">
+                      {result.imported} file entr{result.imported !== 1 ? "ies" : "y"} expanded into{" "}
+                      {result.instances} calendar events (recurring series are expanded for the
+                      next two years).
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -398,7 +536,7 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
               </button>
               <button
                 onClick={handleImport}
-                disabled={(mode === "merge" && mergeNewCount === 0)}
+                disabled={chosen.length === 0}
                 className={`flex-1 px-4 py-2 text-sm font-medium text-white rounded-lg transition-colors disabled:opacity-50 ${
                   mode === "replace"
                     ? "bg-red-600 hover:bg-red-700"
@@ -406,8 +544,8 @@ export function ImportReviewModal({ parsed, fileName, onClose, onBackup }: Impor
                 }`}
               >
                 {mode === "replace"
-                  ? `Replace (${parsed.length} event${parsed.length !== 1 ? "s" : ""})`
-                  : `Import ${mergeNewCount} event${mergeNewCount !== 1 ? "s" : ""}`}
+                  ? `Replace with ${chosen.length}`
+                  : `Import ${chosen.length} event${chosen.length !== 1 ? "s" : ""}`}
               </button>
             </>
           )}

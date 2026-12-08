@@ -92,7 +92,7 @@ export function DayDetailModal({ date, onClose, onEventClick, onNewEvent }: DayD
           ) : (
             events.map((event) => {
               const cal = calendars.find((c) => event.calendarRefs.includes(c.dTag));
-              const color = cal?.color || "#4c6ef5";
+              const color = cal?.color || event.sourceColor || "#4c6ef5";
 
               const description = (() => {
                 try {

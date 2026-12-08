@@ -309,6 +309,16 @@ export interface CalendarEvent {
   createdAt: number;
   /** Unix ms of last local mutation; used by multi-device merge to pick a winner. */
   updatedAt?: number;
+  /** Set for events that come from an external ICS subscription (read-only).
+   *  Subscription events are never published to Nostr and never persisted in
+   *  the Blossom snapshot — they are derived from the feed on each refresh. */
+  sourceId?: string;
+  /** Display name of the subscription this event belongs to. */
+  sourceName?: string;
+  /** Calendar colour of the subscription. */
+  sourceColor?: string;
+  /** True for subscription-derived events: no editing, moving or deleting. */
+  readOnly?: boolean;
   /** Optional per-field LWW timestamps. When present, the snapshot merge
    *  resolves conflicts field-by-field instead of taking the whole
    *  entity from the side with the later top-level `updatedAt`. Keys are

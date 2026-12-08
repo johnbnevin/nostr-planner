@@ -16,6 +16,7 @@ import { verifyEvent } from "nostr-tools/pure";
 import type { NPool } from "@nostrify/nostrify";
 import type { Config } from "./config.js";
 import { buildVEvent } from "@nostr-planner/ical-utils";
+import { handleIcsProxy } from "./icsProxy.js";
 
 const KIND_DATE_EVENT = 31922;
 const KIND_TIME_EVENT = 31923;
@@ -177,12 +178,17 @@ export function startCaldavServer(config: Config, pool: NPool): Server | null {
   if (!config.caldavPort) return null;
 
   const server = createServer(async (req, res) => {
+    // Subscription fetch proxy: GET /ics?url=…
+    // Serves CORS headers so the web app can pull feeds that browsers can't
+    // fetch directly.
+    if (await handleIcsProxy(req, res, { trustProxy: config.trustProxy })) return;
+
     const url = new URL(req.url || "/", `http://localhost:${config.caldavPort}`);
     const match = url.pathname.match(/^\/cal\/([a-z0-9]+)\.ics$/);
 
     if (!match) {
       res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("Not found. Use /cal/{npub}.ics");
+      res.end("Not found. Use /cal/{npub}.ics or /ics?url={feed}");
       return;
     }
 

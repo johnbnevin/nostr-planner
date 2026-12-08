@@ -26,6 +26,8 @@ export function SettingsPanel({ onClose, onBackup, onShareView }: SettingsPanelP
     setPrimaryRelay,
     primaryBlossom,
     setPrimaryBlossom,
+    icsProxy,
+    setIcsProxy,
   } = useSettings();
   const { calendars } = useCalendar();
   const { nip65Relays } = useNostr();
@@ -408,6 +410,41 @@ export function SettingsPanel({ onClose, onBackup, onShareView }: SettingsPanelP
               </div>
             </div>
           )}
+
+          {/* Subscribed calendar proxy */}
+          <div>
+            <h3 className="text-sm font-semibold text-gray-700 mb-2 flex items-center gap-2">
+              <Radio className="w-4 h-4" /> Subscribed calendars
+            </h3>
+            <p className="text-xs text-gray-400 mb-3">
+              Most calendar feeds (Google, Apple, Outlook) don't allow direct
+              browser access. Set a proxy URL to subscribe to them here. A URL
+              containing <code className="text-[11px]">{"{url}"}</code> has the
+              encoded feed URL substituted; otherwise the feed URL is appended as{" "}
+              <code className="text-[11px]">?url=</code>. Leave empty to fetch
+              feeds directly.
+            </p>
+            <input
+              key={icsProxy}
+              type="url"
+              inputMode="url"
+              placeholder="https://your-proxy.example/ics?url={url}"
+              defaultValue={icsProxy}
+              onBlur={(e) => setIcsProxy(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+              }}
+              className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500"
+            />
+            {icsProxy && (
+              <button
+                onClick={() => setIcsProxy("")}
+                className="mt-1.5 text-xs text-gray-500 hover:text-gray-700"
+              >
+                Clear proxy
+              </button>
+            )}
+          </div>
 
           {/* Notifications */}
           <div>

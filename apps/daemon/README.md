@@ -12,6 +12,8 @@ The daemon is **not required** for the planner to work. All core functionality (
 
 3. **CalDAV/iCal Feed** — Serves public calendar events as `.ics` files that Google Calendar, Apple Calendar, and Outlook can subscribe to.
 
+4. **Subscription Proxy** — `GET /ics?url=…` lets the web app fetch external calendar feeds that block direct browser access (CORS).
+
 ## Architecture
 
 ```
@@ -77,6 +79,22 @@ http://localhost:8080/cal/{npub}.ics
 ```
 
 Subscribe to this URL in Google Calendar, Apple Calendar, or Outlook. Only **public** events (kinds 31922, 31923) are exposed. Private/encrypted events are never included.
+
+## Subscription proxy (CORS)
+
+Google, Apple and Outlook serve `.ics` with no `Access-Control-Allow-Origin`, so the
+browser build of the planner cannot fetch them directly. The same server exposes a
+narrow proxy for that:
+
+```
+http://localhost:8080/ics?url=https%3A%2F%2Fexample.com%2Fcalendar.ics
+```
+
+Paste that base URL (`http://localhost:8080/ics?url={url}`) into
+**Settings → Subscribed calendars** in the app. The proxy only fetches http(s),
+rejects private/loopback addresses (and re-checks every redirect), caps responses at
+5 MB with a 20 s timeout, rate-limits per IP, and never forwards cookies or
+credentials. It is part of the CalDAV server, so `CALDAV_PORT` must be set.
 
 ## Nostr Events
 

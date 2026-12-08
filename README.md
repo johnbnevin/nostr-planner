@@ -23,6 +23,7 @@ A personal calendar and planner built on the [Nostr](https://nostr.com) protocol
 - **Shared calendars** with end-to-end encryption (AES-256-GCM key envelopes via NIP-44)
 - **Recurring events** (daily, weekly, monthly, yearly) with iCal RRULE interop
 - **iCal import/export** and CalDAV feed for Google Calendar / Apple Calendar / Outlook
+- **Subscribed calendars** — follow external `.ics` URLs; new, changed and future instances refresh automatically and stay read-only
 - **Blossom backup** — encrypted blob backup to resilient storage servers
 - **Push notifications and daily digest emails** via the optional daemon
 - **Cross-platform** — web, desktop (Windows/macOS/Linux), and mobile (iOS/Android) via Tauri v2

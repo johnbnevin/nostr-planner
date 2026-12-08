@@ -523,6 +523,13 @@ export function CalendarApp() {
       id: "",
       dTag: "",
       seriesId: undefined,
+      // A subscription event has no calendar assignment of its own; default
+      // the copy to the first calendar so it doesn't become an orphan.
+      calendarRefs: source.calendarRefs.length > 0 ? source.calendarRefs : [calendars[0].dTag],
+      sourceId: undefined,
+      sourceName: undefined,
+      sourceColor: undefined,
+      readOnly: false,
       start: shiftedStart,
       end: shiftedEnd,
     });

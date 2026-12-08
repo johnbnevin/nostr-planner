@@ -15,14 +15,15 @@ import {
   Tag,
   Settings2,
   MailPlus,
+  RefreshCw,
+  Rss,
 } from "lucide-react";
 import { nip19 } from "nostr-tools";
 import { useNostr } from "../contexts/NostrContext";
 import { useCalendar } from "../contexts/CalendarContext";
 import { useSharing } from "../contexts/SharingContext";
 import { useSettings } from "../contexts/SettingsContext";
-import { CALENDAR_COLORS } from "../lib/nostr";
-import { isNip44Available } from "../lib/crypto";
+import { CALENDAR_COLORS } from "../lib/nostr";import { isNip44Available } from "../lib/crypto";
 import { downloadIcalFile, parseIcalFile } from "../lib/ical";
 import type { ParsedIcalEvent } from "../lib/ical";
 import { HashtagManagerModal } from "./HashtagManagerModal";
@@ -307,6 +308,52 @@ function SidebarContent({
   const [dragOverDTag, setDragOverDTag] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  // ── External (subscribed) calendars ─────────────────────────────────
+  // Read-only ICS feeds. Fetched on a schedule and re-expanded locally; never
+  // published to Nostr (the events belong to someone else).
+  const {
+    subscriptions,
+    subscribeToCalendar,
+    unsubscribeFromCalendar,
+    toggleSubscription,
+    refreshSubscription,
+  } = useCalendar();
+  const { icsProxy } = useSettings();
+  const [subsExpanded, setSubsExpanded] = useState(true);
+  const [showAddSub, setShowAddSub] = useState(false);
+  const [subUrl, setSubUrl] = useState("");
+  const [subBusy, setSubBusy] = useState(false);
+  const [subError, setSubError] = useState("");
+  const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+
+  const handleSubscribe = async () => {
+    const url = subUrl.trim();
+    if (!url || subBusy) return;
+    setSubBusy(true);
+    setSubError("");
+    try {
+      await subscribeToCalendar(url);
+      setSubUrl("");
+      setShowAddSub(false);
+    } catch (err) {
+      setSubError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubBusy(false);
+    }
+  };
+
+  const handleRefreshSub = async (id: string) => {
+    if (refreshingSubId) return;
+    setRefreshingSubId(id);
+    try {
+      await refreshSubscription(id);
+    } catch {
+      // The failure lands on the subscription row (lastError) for display.
+    } finally {
+      setRefreshingSubId(null);
+    }
+  };
+
   const handleCreateCalendar = async () => {
     if (!newCalName.trim() || creating) return;
     const name = newCalName.trim();
@@ -351,7 +398,10 @@ function SidebarContent({
   };
 
   const handleExport = () => {
-    void downloadIcalFile(filteredEvents, "nostr-planner.ics");
+    // Only the user's own events: subscribed feeds are read-only mirrors of
+    // someone else's calendar and shouldn't be re-published in an export.
+    const ownEvents = filteredEvents.filter((e) => !e.readOnly);
+    void downloadIcalFile(ownEvents, "nostr-planner.ics");
   };
 
   const handleCalDragStart = useCallback((dTag: string) => {
@@ -642,6 +692,165 @@ function SidebarContent({
           </div>
         )}
       </div>
+
+      {/* Subscribed calendars — read-only external ICS feeds. Separate from
+          "My Calendars" because these events are derived from a remote URL,
+          can't be edited, and are never published to Nostr. */}
+      {subsExpanded || subscriptions.length > 0 ? (
+        <div className="mb-6">
+          <div className="flex items-center justify-between mb-2">
+            <button
+              onClick={() => setSubsExpanded(!subsExpanded)}
+              className="flex items-center gap-1 text-sm font-semibold text-gray-700 hover:text-gray-900"
+            >
+              {subsExpanded ? (
+                <ChevronDown className="w-4 h-4" />
+              ) : (
+                <ChevronRight className="w-4 h-4" />
+              )}
+              <Rss className="w-3.5 h-3.5" />
+              Subscribed Calendars
+              {subscriptions.length > 0 && (
+                <span className="ml-1 text-[10px] font-medium text-gray-500 bg-gray-100 px-1.5 py-0.5 rounded-full">
+                  {subscriptions.length}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => {
+                setShowAddSub(!showAddSub);
+                setSubError("");
+              }}
+              className="p-1 text-gray-400 hover:text-primary-600 rounded"
+              title="Subscribe to a calendar URL"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {subsExpanded && (
+            <div className="space-y-1">
+              {subscriptions.map((sub) => (
+                <div key={sub.id} className="group relative">
+                  <div className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-gray-50">
+                    <input
+                      type="checkbox"
+                      checked={sub.enabled}
+                      onChange={() => void toggleSubscription(sub.id)}
+                      title={sub.enabled ? "Hide this feed" : "Show this feed"}
+                      className="w-3.5 h-3.5 rounded flex-shrink-0"
+                    />
+                    <span
+                      className="w-2.5 h-2.5 rounded-full flex-shrink-0"
+                      style={{ backgroundColor: sub.color }}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm text-gray-800 truncate">{sub.name}</div>
+                      <div className="text-[10px] text-gray-400 truncate">
+                        {sub.lastError ? (
+                          <span className="text-red-600" title={sub.lastError}>
+                            {sub.lastError}
+                          </span>
+                        ) : sub.lastFetchedAt ? (
+                          <>
+                            {sub.eventCount ?? 0} events · synced{" "}
+                            {new Date(sub.lastFetchedAt).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </>
+                        ) : (
+                          "never synced"
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-all flex-shrink-0">
+                      <button
+                        onClick={() => void handleRefreshSub(sub.id)}
+                        disabled={refreshingSubId === sub.id}
+                        className="p-0.5 text-gray-400 hover:text-primary-600 disabled:opacity-50"
+                        title="Refresh now"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${refreshingSubId === sub.id ? "animate-spin" : ""}`}
+                        />
+                      </button>
+                      <button
+                        onClick={() => void unsubscribeFromCalendar(sub.id)}
+                        className="p-0.5 text-gray-400 hover:text-red-500"
+                        title="Unsubscribe"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+              {showAddSub ? (
+                <div className="pl-5 mt-2">
+                  <input
+                    type="url"
+                    inputMode="url"
+                    placeholder="https://example.com/calendar.ics"
+                    value={subUrl}
+                    onChange={(e) => setSubUrl(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleSubscribe();
+                      if (e.key === "Escape") {
+                        setShowAddSub(false);
+                        setSubUrl("");
+                        setSubError("");
+                      }
+                    }}
+                    className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-primary-500"
+                    autoFocus
+                  />
+                  <div className="flex gap-1 mt-1.5">
+                    <button
+                      onClick={() => void handleSubscribe()}
+                      disabled={!subUrl.trim() || subBusy}
+                      className="px-2 py-0.5 text-xs bg-primary-600 text-white rounded hover:bg-primary-700 disabled:opacity-50"
+                    >
+                      {subBusy ? "Checking…" : "Subscribe"}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowAddSub(false);
+                        setSubUrl("");
+                        setSubError("");
+                      }}
+                      className="px-2 py-0.5 text-xs text-gray-500 hover:text-gray-700"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {subError && (
+                    <p className="mt-1.5 text-[11px] text-red-600 leading-snug">{subError}</p>
+                  )}
+                  {!icsProxy && (
+                    <p className="mt-1.5 text-[11px] text-gray-400 leading-snug">
+                      Google, Apple and Outlook feeds block direct browser access. If
+                      subscribing fails, set a proxy URL in Settings.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <button
+                  onClick={() => {
+                    setShowAddSub(true);
+                    setSubError("");
+                  }}
+                  className="flex items-center gap-1.5 px-2 py-1 text-xs text-primary-600 hover:text-primary-700 hover:bg-primary-50 rounded-lg transition-colors mt-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Subscribe by URL
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : null}
 
       {/* Hashtags — filter events by one or more hashtags (OR logic: event
           appears if it carries any of the active tags). Click a tag to toggle

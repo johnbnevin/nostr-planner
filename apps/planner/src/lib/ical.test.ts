@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { exportToIcal, parseIcalFile } from "./ical";
+import { exportToIcal, parseIcalFile, parseIcalCalendarName } from "./ical";
 import type { CalendarEvent } from "./nostr";
 
 function baseEvent(over: Partial<CalendarEvent>): CalendarEvent {
@@ -122,5 +122,92 @@ describe("RRULE import", () => {
     ].join("\r\n");
     const [parsed] = parseIcalFile(ics);
     expect(parsed.recurrence).toEqual({ freq: "weekly", count: 4 });
+  });
+});
+
+// ── Subscription-oriented properties ──────────────────────────────────
+
+describe("subscription properties", () => {
+  it("keeps the raw RRULE alongside the parsed rule", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:wd@y",
+      "DTSTART;VALUE=DATE:20260105",
+      "RRULE:FREQ=WEEKLY;BYDAY=MO,WE",
+      "SUMMARY:Weekdays",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.uid).toBe("wd@y");
+    expect(parsed.rruleRaw).toBe("FREQ=WEEKLY;BYDAY=MO,WE");
+  });
+
+  it("parses EXDATE lists", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:ex@y",
+      "DTSTART;VALUE=DATE:20260101",
+      "RRULE:FREQ=DAILY;COUNT=4",
+      "EXDATE;VALUE=DATE:20260102,20260103",
+      "SUMMARY:Excluded",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.exdates?.map((d) => d.getDate())).toEqual([2, 3]);
+  });
+
+  it("marks STATUS:CANCELLED events", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:c@y",
+      "DTSTART;VALUE=DATE:20260101",
+      "STATUS:CANCELLED",
+      "SUMMARY:Cancelled",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.cancelled).toBe(true);
+    expect(parsed.status).toBe("CANCELLED");
+  });
+
+  it("parses RECURRENCE-ID overrides", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:ov@y",
+      "RECURRENCE-ID;VALUE=DATE:20260108",
+      "DTSTART;VALUE=DATE:20260109",
+      "SUMMARY:Moved instance",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.recurrenceId?.getDate()).toBe(8);
+    expect(parsed.start.getDate()).toBe(9);
+  });
+
+  it("derives the end from DURATION when DTEND is absent", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:dur@y",
+      "DTSTART:20260601T090000Z",
+      "DURATION:PT90M",
+      "SUMMARY:Duration",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.end?.toISOString()).toBe("2026-06-01T10:30:00.000Z");
+  });
+
+  it("reads X-WR-CALNAME from the feed", () => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "X-WR-CALNAME:US Holidays",
+      "BEGIN:VEVENT",
+      "UID:n@y",
+      "DTSTART;VALUE=DATE:20260101",
+      "SUMMARY:New Year",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    expect(parseIcalCalendarName(ics)).toBe("US Holidays");
   });
 });

@@ -42,6 +42,7 @@ import {
   generateDTag,
   buildDateEventTags,
   buildTimeEventTags,
+  parseCalendarEvent,
   CALENDAR_COLORS,
   formatDateTag,
   type CalendarEvent,
@@ -53,6 +54,7 @@ import {
   isSharedEncryptedEvent,
   encryptEvent,
   encryptEventWithSharedKey,
+  decryptEvent,
 } from "../lib/crypto";
 import {
   generateSharedKey,
@@ -75,6 +77,19 @@ import { logger } from "../lib/logger";
 import { lsSet } from "../lib/storage";
 import { cacheCalendarData, loadCachedCalendarData } from "../lib/eventCache";
 import { withFieldStamps } from "../lib/merge";
+import {
+  loadSubscriptions,
+  saveSubscription,
+  removeSubscriptionRow,
+  fetchIcs,
+  buildSubscriptionEvents,
+  subscriptionNameFromFeed,
+  refreshMinsFromFeed,
+  isFetchableUrl,
+  redactUrl,
+  DEFAULT_REFRESH_MINS,
+  type CalendarSubscription,
+} from "../lib/subscriptions";
 import { useUndoRedo } from "../hooks/useUndoRedo";
 
 const log = logger("calendar");
@@ -165,6 +180,23 @@ interface CalendarContextValue {
   leaveSharedCalendarAndCleanup: (calDTag: string) => Promise<void>;
   /** Add an event to state immediately (before relay confirmation). */
   addEventOptimistic: (event: CalendarEvent) => void;
+  /** Add several events at once (used by .ics import) and publish the ones
+   *  that belong on a public/shared calendar. Private events stay local and
+   *  are persisted by the Blossom snapshot like any other private event. */
+  addEventsBulk: (events: CalendarEvent[]) => Promise<void>;
+  /** Read-only external calendars the user subscribed to. */
+  subscriptions: CalendarSubscription[];
+  /** Subscribe to an ICS feed by URL. Fetches immediately so a bad/CORS-blocked
+   *  URL fails at the moment the user adds it. */
+  subscribeToCalendar: (url: string, name?: string) => Promise<void>;
+  /** Stop following a feed and drop its cached events. */
+  unsubscribeFromCalendar: (id: string) => Promise<void>;
+  /** Show/hide a subscription's events without removing it. */
+  toggleSubscription: (id: string) => Promise<void>;
+  /** Re-fetch one subscription now. */
+  refreshSubscription: (id: string) => Promise<void>;
+  /** Re-fetch every enabled subscription whose poll interval has elapsed. */
+  refreshDueSubscriptions: (force?: boolean) => Promise<void>;
   /** Tombstones for events deleted locally or on another device. Kept in
    *  state so they survive cross-device merges — without them, a delete
    *  can be silently resurrected when another device's snapshot still
@@ -333,10 +365,12 @@ function buildEventTags(e: CalendarEvent): string[][] {
 
 export function CalendarProvider({ children }: { children: ReactNode }) {
   const { pubkey, relays, signEvent, publishEvent, signer } = useNostr();
-  const { shouldEncrypt, canPublish, primaryRelay, publicCalendars } = useSettings();
+  const { shouldEncrypt, canPublish, primaryRelay, publicCalendars, icsProxy } = useSettings();
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [eventTombstones, setEventTombstones] = useState<CalendarEvent[]>([]);
   const [calendars, setCalendars] = useState<CalendarCollection[]>([]);
+  const [subscriptions, setSubscriptions] = useState<CalendarSubscription[]>([]);
+  const [subscribedEvents, setSubscribedEvents] = useState<CalendarEvent[]>([]);
   const [activeCalendarIds, setActiveCalendarIds] = useState<Set<string>>(
     new Set()
   );
@@ -494,6 +528,112 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
     };
   }, [pubkey]);
 
+  // ── One-time recovery + cleanup: malformed .ics imports ──────────────
+  //
+  // Builds before this one published imports as plaintext NIP-52 kinds
+  // (31922/31923) whose content was really NIP-44 ciphertext and whose only
+  // tags were `d` + `encrypted=nip44`. The app could never read them back
+  // (private data is normally Blossom-only), so users lost imported events.
+  //
+  // The ciphertext is still decryptable by its owner, so this pass *recovers*
+  // each event into local state first, then publishes kind-5 deletions for the
+  // malformed relay copies. Runs once per pubkey; skipped entirely when NIP-44
+  // isn't available so we never delete data we can't rescue.
+  useEffect(() => {
+    if (!pubkey || !signer || !isNip44Available(signer)) return;
+    const key = `planner-recovered-malformed-imports-${pubkey}`;
+    try {
+      if (localStorage.getItem(key)) return;
+    } catch { /* private mode — attempt the cleanup anyway */ }
+    let cancelled = false;
+    (async () => {
+      try {
+        const raw = await queryEvents(relays, {
+          kinds: [KIND_DATE_EVENT, KIND_TIME_EVENT],
+          authors: [pubkey],
+          limit: 1000,
+        });
+        const junk = raw.filter((e) => e.pubkey === pubkey && isEncryptedEvent(e.tags));
+        if (junk.length === 0) {
+          lsSet(key, "1");
+          return;
+        }
+
+        // 1. Recover: decrypt each malformed event back into a real one.
+        const recovered: CalendarEvent[] = [];
+        for (const e of junk) {
+          if (cancelled) return;
+          const dTag = e.tags.find((t) => t[0] === "d")?.[1];
+          if (!dTag) continue;
+          try {
+            const decrypted = await decryptEvent(pubkey, e.content, e.kind, dTag, signer);
+            const parsed = parseCalendarEvent({
+              ...e,
+              kind: decrypted.kind,
+              tags: decrypted.tags,
+              content: decrypted.content,
+            });
+            if (!parsed) continue;
+            // Don't resurrect a duplicate the user already re-imported.
+            const alreadyHave = eventsRef.current.some(
+              (existing) =>
+                existing.title.toLowerCase() === parsed.title.toLowerCase() &&
+                existing.start.getTime() === parsed.start.getTime()
+            );
+            if (!alreadyHave) recovered.push(parsed);
+          } catch (err) {
+            log.warn("malformed-import recovery: could not decrypt", dTag, err);
+          }
+        }
+        if (cancelled) return;
+        if (recovered.length > 0) {
+          // Private by construction (no calendar refs) → local state + Blossom.
+          await addEventsBulk(recovered);
+          // Also seed the offline cache: if the Blossom snapshot restore lands
+          // after this pass it merges cache + remote, and without this write the
+          // recovered events would be dropped by the replace.
+          void cacheCalendarData(
+            pubkey,
+            [...eventsRef.current, ...recovered],
+            calendarsRef.current
+          );
+          log.info("recovered", recovered.length, "previously unreadable imported events");
+        }
+
+        // 2. Clean up the malformed relay copies.
+        let published = 0;
+        for (const e of junk) {
+          if (cancelled) return;
+          const dTag = e.tags.find((t) => t[0] === "d")?.[1];
+          if (!dTag) continue;
+          try {
+            const del = await signEvent({
+              kind: 5,
+              created_at: Math.floor(Date.now() / 1000),
+              tags: [["a", `${e.kind}:${pubkey}:${dTag}`], ["reason", "malformed-import"]],
+              content: "cleanup: malformed encrypted calendar event",
+            });
+            await publishEvent(del);
+            published++;
+          } catch (err) {
+            log.warn("malformed-import cleanup: could not delete", dTag, err);
+          }
+        }
+        // Only mark done when every deletion went out; otherwise retry next login.
+        if (!cancelled && published === junk.length) {
+          lsSet(key, "1");
+          if (published > 0) log.info("purged", published, "malformed imported events from relays");
+        }
+      } catch (err) {
+        log.debug("malformed-import cleanup query failed:", err);
+      }
+    })();
+    return () => { cancelled = true; };
+    // addEventsBulk is stable enough for a one-shot pass; including it would
+    // re-run the pass whenever the callback identity changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pubkey, relays, signer, signEvent, publishEvent]);
+
   // Re-load deletedDTags from localStorage whenever the logged-in user changes.
   // The useState initialiser only runs once on mount; without this effect, if
   // user A logs out and user B logs in within the same session, user A's
@@ -517,6 +657,197 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
 
   const defaultCalendarId = calendars.length > 0 ? calendars[0].dTag : null;
 
+  // ── External calendar subscriptions (read-only, never published) ──────
+  //
+  // Subscribed feeds are expanded into read-only CalendarEvents over a rolling
+  // window. They are deliberately kept OUT of `events`: they must not enter the
+  // Blossom snapshot, must not be published, and must not be editable. They are
+  // appended to `filteredEvents` at render time instead.
+
+  /** Mirror of `subscriptions` readable from async callbacks. */
+  const subscriptionsRef = useRef<CalendarSubscription[]>([]);
+  /** Ids with a fetch in flight, so a timer tick can't double-fetch a feed. */
+  const refreshInFlightRef = useRef<Set<string>>(new Set());
+
+  /** Re-expand every stored feed body into instances (works offline). */
+  const reexpandSubscriptions = useCallback((subs: CalendarSubscription[]): CalendarEvent[] => {
+    const out: CalendarEvent[] = [];
+    for (const sub of subs) {
+      if (!sub.raw) continue;
+      try {
+        out.push(...buildSubscriptionEvents(sub, sub.raw));
+      } catch (err) {
+        log.warn("subscription expansion failed for", redactUrl(sub.url), err);
+      }
+    }
+    return out;
+  }, []);
+
+  /** Replace the subscription list + rebuild their events in one pass. */
+  const applySubscriptions = useCallback((next: CalendarSubscription[]) => {
+    subscriptionsRef.current = next;
+    setSubscriptions(next);
+    setSubscribedEvents(reexpandSubscriptions(next));
+  }, [reexpandSubscriptions]);
+
+  /** Fetch one feed, persist the outcome (including errors), return the row. */
+  const refreshOneSubscription = useCallback(async (
+    sub: CalendarSubscription
+  ): Promise<CalendarSubscription> => {
+    if (refreshInFlightRef.current.has(sub.id)) return sub;
+    refreshInFlightRef.current.add(sub.id);
+    const now = Date.now();
+    try {
+      const res = await fetchIcs({
+        url: sub.url,
+        proxy: icsProxy,
+        etag: sub.etag,
+        lastModified: sub.lastModified,
+      });
+      if (res.notModified && sub.raw) {
+        const unchanged: CalendarSubscription = {
+          ...sub,
+          lastFetchedAt: now,
+          lastError: undefined,
+          etag: res.etag ?? sub.etag,
+          lastModified: res.lastModified ?? sub.lastModified,
+        };
+        if (pubkey) await saveSubscription(pubkey, unchanged);
+        return unchanged;
+      }
+      if (!res.text) throw new Error("The feed returned no data");
+      const updated: CalendarSubscription = {
+        ...sub,
+        raw: res.text,
+        etag: res.etag,
+        lastModified: res.lastModified,
+        lastFetchedAt: now,
+        lastError: undefined,
+        refreshMins: refreshMinsFromFeed(res.text),
+      };
+      updated.eventCount = buildSubscriptionEvents(updated, res.text).length;
+      if (pubkey) await saveSubscription(pubkey, updated);
+      return updated;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log.warn("subscription refresh failed:", redactUrl(sub.url), message);
+      const failed: CalendarSubscription = { ...sub, lastError: message, lastFetchedAt: now };
+      if (pubkey) await saveSubscription(pubkey, failed);
+      return failed;
+    } finally {
+      refreshInFlightRef.current.delete(sub.id);
+    }
+  }, [icsProxy, pubkey]);
+
+  const refreshSubscription = useCallback(async (id: string) => {
+    const sub = subscriptionsRef.current.find((s) => s.id === id);
+    if (!sub) return;
+    const updated = await refreshOneSubscription(sub);
+    applySubscriptions(subscriptionsRef.current.map((s) => (s.id === id ? updated : s)));
+    if (updated.lastError) throw new Error(updated.lastError);
+  }, [applySubscriptions, refreshOneSubscription]);
+
+  const refreshDueSubscriptions = useCallback(async (force = false) => {
+    const now = Date.now();
+    const due = subscriptionsRef.current.filter((s) => {
+      if (!s.enabled) return false;
+      if (force) return true;
+      if (!s.lastFetchedAt) return true;
+      return now - s.lastFetchedAt >= (s.refreshMins || DEFAULT_REFRESH_MINS) * 60_000;
+    });
+    for (const sub of due) {
+      const updated = await refreshOneSubscription(sub);
+      applySubscriptions(
+        subscriptionsRef.current.map((s) => (s.id === updated.id ? updated : s))
+      );
+    }
+  }, [applySubscriptions, refreshOneSubscription]);
+
+  const subscribeToCalendar = useCallback(async (url: string, name?: string) => {
+    const trimmed = url.trim();
+    if (!isFetchableUrl(trimmed)) throw new Error("Enter an http(s) calendar URL");
+    if (subscriptionsRef.current.some((s) => s.url === trimmed)) {
+      throw new Error("You're already subscribed to that calendar");
+    }
+    // Fetch before persisting: a CORS-blocked or invalid URL should fail at
+    // the moment the user adds it, not silently appear and never update.
+    const res = await fetchIcs({ url: trimmed, proxy: icsProxy });
+    if (!res.text) throw new Error("The feed returned no data");
+
+    const id = generateDTag().slice(0, 16);
+    const sub: CalendarSubscription = {
+      id,
+      url: trimmed,
+      name: name?.trim() || subscriptionNameFromFeed(trimmed, res.text),
+      color: CALENDAR_COLORS[subscriptionsRef.current.length % CALENDAR_COLORS.length],
+      enabled: true,
+      refreshMins: refreshMinsFromFeed(res.text),
+      etag: res.etag,
+      lastModified: res.lastModified,
+      lastFetchedAt: Date.now(),
+      raw: res.text,
+    };
+    sub.eventCount = buildSubscriptionEvents(sub, res.text).length;
+    if (pubkey) await saveSubscription(pubkey, sub);
+    applySubscriptions([...subscriptionsRef.current, sub]);
+  }, [applySubscriptions, icsProxy, pubkey]);
+
+  const unsubscribeFromCalendar = useCallback(async (id: string) => {
+    if (pubkey) await removeSubscriptionRow(pubkey, id);
+    applySubscriptions(subscriptionsRef.current.filter((s) => s.id !== id));
+  }, [applySubscriptions, pubkey]);
+
+  const toggleSubscription = useCallback(async (id: string) => {
+    const sub = subscriptionsRef.current.find((s) => s.id === id);
+    if (!sub) return;
+    const updated = { ...sub, enabled: !sub.enabled };
+    if (pubkey) await saveSubscription(pubkey, updated);
+    applySubscriptions(subscriptionsRef.current.map((s) => (s.id === id ? updated : s)));
+  }, [applySubscriptions, pubkey]);
+
+  // Load subscriptions on login, re-expand offline, then refresh anything due.
+  useEffect(() => {
+    if (!pubkey) {
+      subscriptionsRef.current = [];
+      setSubscriptions([]);
+      setSubscribedEvents([]);
+      return;
+    }
+    let cancelled = false;
+    void loadSubscriptions(pubkey).then((subs) => {
+      if (cancelled) return;
+      applySubscriptions(subs);
+      void refreshDueSubscriptions();
+    });
+    return () => { cancelled = true; };
+  }, [pubkey, applySubscriptions, refreshDueSubscriptions]);
+
+  // Poll loop: a cheap 5-minute tick that only fetches feeds whose own refresh
+  // interval has elapsed. Also catches up on focus/visibility after sleep.
+  useEffect(() => {
+    if (!pubkey) return;
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      void refreshDueSubscriptions();
+    };
+    const interval = setInterval(tick, 5 * 60_000);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("focus", tick);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("focus", tick);
+    };
+  }, [pubkey, refreshDueSubscriptions]);
+
+  /** Subscription events whose calendar is currently enabled. */
+  const visibleSubscribedEvents = useMemo(() => {
+    if (subscribedEvents.length === 0) return [];
+    const enabled = new Set(subscriptions.filter((s) => s.enabled).map((s) => s.id));
+    if (enabled.size === 0) return [];
+    return subscribedEvents.filter((e) => e.sourceId && enabled.has(e.sourceId));
+  }, [subscribedEvents, subscriptions]);
+
   const filteredEvents = useMemo(() => {
     const calendarFiltered = calendars.length === 0
       ? events
@@ -528,14 +859,20 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
           }
           return e.calendarRefs.some((ref) => activeCalendarIds.has(ref));
         });
-    if (activeTags.size === 0) return calendarFiltered;
+    // Subscription events are appended after the calendar filter: they belong
+    // to a feed, not to a calendar collection, so `activeCalendarIds` must not
+    // hide them. Their own enabled flag is handled above.
+    const combined = visibleSubscribedEvents.length > 0
+      ? [...calendarFiltered, ...visibleSubscribedEvents]
+      : calendarFiltered;
+    if (activeTags.size === 0) return combined;
     // OR logic: an event matches if it carries at least one of the active
     // tags. Users typically want "show me work OR personal" rather than
     // "events tagged BOTH work AND personal", which is rarely useful.
-    return calendarFiltered.filter((e) =>
+    return combined.filter((e) =>
       e.hashtags.some((t) => activeTags.has(t))
     );
-  }, [events, calendars, activeCalendarIds, defaultCalendarId, activeTags]);
+  }, [events, calendars, activeCalendarIds, defaultCalendarId, activeTags, visibleSubscribedEvents]);
 
   // ── Refresh ────────────────────────────────────────────────────────
 
@@ -1172,6 +1509,9 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
 
   const moveEvent = useCallback(
     async (event: CalendarEvent, newStart: Date) => {
+      // Subscription events are derived from an external feed; moving one
+      // locally would just be undone by the next refresh.
+      if (event.readOnly) return;
       const prevStart = event.start;
       await moveEventInternal(event, newStart);
       pushUndo({
@@ -1209,6 +1549,44 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
       return [...filtered, ev];
     });
   }, []);
+
+  /**
+   * Add a batch of events (used by .ics import).
+   *
+   * State is updated first and unconditionally: the calendar must show the
+   * events immediately, and private events are made durable by the Blossom
+   * autosave that watches `events` — not by a relay round-trip. Only events
+   * assigned to a public (plaintext NIP-52) or shared (AES-GCM) calendar are
+   * published; private events never touch a relay, matching every other write
+   * path in the app.
+   */
+  const addEventsBulk = useCallback(async (incoming: CalendarEvent[]) => {
+    if (incoming.length === 0) return;
+    setEvents((prev) => {
+      const byKey = new Map(prev.map((e) => [`${e.kind}:${e.pubkey}:${e.dTag}`, e]));
+      for (const ev of incoming) byKey.set(`${ev.kind}:${ev.pubkey}:${ev.dTag}`, ev);
+      return [...byKey.values()];
+    });
+
+    for (const ev of incoming) {
+      const sharedKey = getSharedKeyForCalendars(ev.calendarRefs);
+      const isPrivate = !sharedKey && shouldEncrypt(ev.calendarRefs);
+      if (isPrivate) continue;
+      if (!pubkey) continue;
+      await signAndPublish(
+        pubkey,
+        ev.kind,
+        buildEventTags(ev),
+        ev.content,
+        !sharedKey,
+        signEvent,
+        publishEvent,
+        signer,
+        sharedKey?.key,
+        sharedKey?.calDTag
+      );
+    }
+  }, [pubkey, shouldEncrypt, getSharedKeyForCalendars, signEvent, publishEvent, signer]);
 
   const applySnapshot = useCallback((evs: CalendarEvent[], cals: CalendarCollection[]) => {
     // Split tombstones out of the live events list. Tombstones originate
@@ -1977,6 +2355,13 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
     convertToShared,
     leaveSharedCalendarAndCleanup,
     addEventOptimistic,
+    addEventsBulk,
+    subscriptions,
+    subscribeToCalendar,
+    unsubscribeFromCalendar,
+    toggleSubscription,
+    refreshSubscription,
+    refreshDueSubscriptions,
     eventTombstones,
     applySnapshot,
     lastRemoteSha,
@@ -1992,7 +2377,7 @@ export function CalendarProvider({ children }: { children: ReactNode }) {
     undo,
     redo,
     pushUndoEntry: pushUndo,
-  }), [events, filteredEvents, calendars, activeCalendarIds, allTags, tagsByUsage, locationsByUsage, activeTags, setActiveTags, toggleActiveTag, clearActiveTags, eventsLoading, currentDate, viewMode, toggleCalendar, createCalendar, createSharedCalendar, updateCalendarEvents, getSeriesEvents, renameCalendar, recolorCalendar, deleteCalendar, reorderCalendars, refreshEvents, forceFullRefresh, deleteEvent, deleteSeries, renameTag, deleteTag, renameLocation, deleteLocation, moveEvent, removeMember, convertToShared, leaveSharedCalendarAndCleanup, addEventOptimistic, eventTombstones, applySnapshot, lastRemoteSha, needsCalendarSetup, completeCalendarSetup, decryptionErrors, syncError, undoDepth, redoDepth, undoPreview, redoPreview, undo, redo, pushUndo]);
+  }), [events, filteredEvents, calendars, activeCalendarIds, allTags, tagsByUsage, locationsByUsage, activeTags, setActiveTags, toggleActiveTag, clearActiveTags, eventsLoading, currentDate, viewMode, toggleCalendar, createCalendar, createSharedCalendar, updateCalendarEvents, getSeriesEvents, renameCalendar, recolorCalendar, deleteCalendar, reorderCalendars, refreshEvents, forceFullRefresh, deleteEvent, deleteSeries, renameTag, deleteTag, renameLocation, deleteLocation, moveEvent, removeMember, convertToShared, leaveSharedCalendarAndCleanup, addEventOptimistic, addEventsBulk, subscriptions, subscribeToCalendar, unsubscribeFromCalendar, toggleSubscription, refreshSubscription, refreshDueSubscriptions, eventTombstones, applySnapshot, lastRemoteSha, needsCalendarSetup, completeCalendarSetup, decryptionErrors, syncError, undoDepth, redoDepth, undoPreview, redoPreview, undo, redo, pushUndo]);
 
   return (
     <CalendarContext.Provider

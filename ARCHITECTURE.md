@@ -60,6 +60,8 @@ Technical reference for contributors. Covers data flow, encryption layers, modul
 | `nip46Signer` | `lib/nip46Signer.ts` | NIP-46 remote signer (Amber, Nsec.app) |
 | `backup` | `lib/backup.ts` | Blossom blob backup/restore with SHA-256 verification |
 | `ical` | `lib/ical.ts` | iCal import/export with RRULE support |
+| `recurrence` | `lib/recurrence.ts` | Windowed RRULE expansion (BYDAY/BYMONTHDAY/EXDATE) for subscriptions |
+| `subscriptions` | `lib/subscriptions.ts` | ICS subscription store, feed fetching (direct + CORS proxy), read-only instance building |
 | `platform` | `lib/platform.ts` | Tauri vs. browser detection |
 
 ## Data Flow

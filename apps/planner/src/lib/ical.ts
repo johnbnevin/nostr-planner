@@ -63,6 +63,22 @@ export interface ParsedIcalEvent {
   /** Recurrence rule parsed from an RRULE property, if present. The importer
    *  materializes individual instances from this. */
   recurrence?: RecurrenceRule;
+  /** Stable iCalendar UID. Subscriptions use it to match an event across
+   *  refreshes, so a moved event updates instead of duplicating. */
+  uid?: string;
+  /** Raw RRULE string, kept verbatim. `recurrence` only models the subset
+   *  our own UI can emit (FREQ/COUNT/INTERVAL), which loses BYDAY and
+   *  friends; windowed expansion needs the original rule. */
+  rruleRaw?: string;
+  /** Instances excluded by EXDATE (already converted to local Dates). */
+  exdates?: Date[];
+  /** RECURRENCE-ID target: this VEVENT overrides exactly one instance. */
+  recurrenceId?: Date;
+  /** STATUS property, uppercased ("CANCELLED", "CONFIRMED", "TENTATIVE"). */
+  status?: string;
+  /** True when STATUS:CANCELLED — the event (or one instance) was removed
+   *  upstream and must not be rendered. */
+  cancelled?: boolean;
 }
 
 /**
@@ -171,11 +187,16 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
 
   let inEvent = false;
   let current: Partial<ParsedIcalEvent> = {};
+  /** DURATION property for the current VEVENT (ms), applied at END:VEVENT
+   *  when no DTEND was supplied. Some feeds (and many generated .ics files)
+   *  emit DURATION instead of DTEND. */
+  let currentDurationMs: number | null = null;
 
   for (const line of lines) {
     if (line === "BEGIN:VEVENT") {
       inEvent = true;
       current = { hashtags: [] };
+      currentDurationMs = null;
       continue;
     }
 
@@ -189,6 +210,14 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
         // after the all-day exclusive→inclusive −1 conversion on a degenerate
         // single-day DTEND), so downstream span math stays well-formed.
         let end = current.end;
+        if (!end && currentDurationMs !== null) {
+          // DURATION is an exact length. For all-day events our internal
+          // `end` is the inclusive last day, so a P1D duration ends the same
+          // day; subtract 1ms then floor by whole days.
+          end = current.allDay
+            ? addDays(current.start, Math.max(0, Math.round(currentDurationMs / 86_400_000) - 1))
+            : new Date(current.start.getTime() + currentDurationMs);
+        }
         if (end && end.getTime() < current.start.getTime()) end = undefined;
         events.push({
           title: current.title,
@@ -200,6 +229,12 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
           allDay: current.allDay ?? false,
           hashtags: current.hashtags || [],
           recurrence: current.recurrence,
+          uid: current.uid,
+          rruleRaw: current.rruleRaw,
+          exdates: current.exdates,
+          recurrenceId: current.recurrenceId,
+          status: current.status,
+          cancelled: current.cancelled ?? current.status === "CANCELLED",
         });
       }
       continue;
@@ -256,8 +291,35 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
         // recurring events) don't silently collapse to a single occurrence.
         const rule = fromRRule(value);
         if (rule) current.recurrence = rule;
+        // Keep the raw rule too: windowed expansion (subscriptions) needs
+        // BYDAY/BYMONTHDAY, which `fromRRule` intentionally discards.
+        current.rruleRaw = value.trim();
         break;
       }
+      case "UID":
+        current.uid = value.trim();
+        break;
+      case "STATUS":
+        current.status = value.trim().toUpperCase();
+        break;
+      case "RECURRENCE-ID": {
+        const parsed = parseIcalDate(value, params);
+        if (!isNaN(parsed.date.getTime())) current.recurrenceId = parsed.date;
+        break;
+      }
+      case "EXDATE": {
+        // Comma-separated list sharing the property's params, e.g.
+        // EXDATE;TZID=Europe/London:20260101T090000,20260108T090000
+        const dates = value
+          .split(",")
+          .map((v) => parseIcalDate(v.trim(), params).date)
+          .filter((d) => !isNaN(d.getTime()));
+        if (dates.length > 0) current.exdates = [...(current.exdates ?? []), ...dates];
+        break;
+      }
+      case "DURATION":
+        currentDurationMs = parseIcalDuration(value);
+        break;
       case "CATEGORIES":
         current.hashtags = value.split(",").map((c) => unescapeIcal(c.trim()));
         break;
@@ -265,4 +327,37 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
   }
 
   return events;
+}
+
+/**
+ * Parse an RFC 5545 DURATION value (`P1D`, `PT1H30M`, `P2W`, `P1DT12H`) into
+ * milliseconds. Returns null for anything unparseable so a malformed value
+ * can't silently produce a bogus end date.
+ */
+function parseIcalDuration(value: string): number | null {
+  const m = value.trim().match(/^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i);
+  if (!m) return null;
+  const [, sign, w, d, h, min, s] = m;
+  if (!w && !d && !h && !min && !s) return null;
+  const ms =
+    (parseInt(w || "0") * 7) * 86_400_000 +
+    parseInt(d || "0") * 86_400_000 +
+    parseInt(h || "0") * 3_600_000 +
+    parseInt(min || "0") * 60_000 +
+    parseInt(s || "0") * 1_000;
+  return sign === "-" ? -ms : ms;
+}
+
+/**
+ * Read the calendar's display name from `X-WR-CALNAME`.
+ *
+ * Used when subscribing to a feed so the sidebar can name it without the user
+ * typing anything. Returns null when the property is absent.
+ */
+export function parseIcalCalendarName(icalText: string): string | null {
+  const unfolded = icalText.replace(/\r?\n[ \t]/g, "");
+  const m = unfolded.match(/^X-WR-CALNAME(?:;[^:]*)?:(.+)$/im);
+  if (!m) return null;
+  const name = unescapeIcal(m[1].trim());
+  return name.length > 0 ? name.slice(0, 120) : null;
 }

@@ -370,7 +370,8 @@ export function MonthView({ onEventClick, onDateClick, onDayDetail, onEventCopy,
             {/* Spanning bars for multi-day all-day events. */}
             {week.bars.map((bar) => {
               const cal = calendars.find((c) => bar.event.calendarRefs.includes(c.dTag));
-              const color = cal?.color;
+              const color = cal?.color || bar.event.sourceColor;
+              const locked = Boolean(bar.event.readOnly);
               const barStyle: CSSProperties = {
                 gridColumn: `${bar.startCol + 1} / span ${bar.span}`,
                 gridRow: bar.lane + 2,
@@ -378,12 +379,12 @@ export function MonthView({ onEventClick, onDateClick, onDayDetail, onEventCopy,
               return (
                 <button
                   key={`bar-${bar.event.dTag}-${bar.startCol}`}
-                  draggable
-                  onDragStart={(e) => handleDragStart(e, bar.event)}
-                  onDragEnd={handleDragEnd}
+                  draggable={!locked}
+                  onDragStart={locked ? undefined : (e) => handleDragStart(e, bar.event)}
+                  onDragEnd={locked ? undefined : handleDragEnd}
                   onDragOver={(e) => handleDragOver(e, format(week.days[bar.startCol], "yyyy-MM-dd"))}
                   onDragLeave={handleDragLeave}
-                  onDrop={(e) => handleDrop(e, week.days[bar.startCol])}
+                  onDrop={locked ? undefined : (e) => handleDrop(e, week.days[bar.startCol])}
                   onClick={(e) => {
                     e.stopPropagation();
                     if (consumeLongPress()) return;
@@ -443,16 +444,17 @@ export function MonthView({ onEventClick, onDateClick, onDayDetail, onEventCopy,
                   )}
                   {shown.map((event) => {
                     const cal = calendars.find((c) => event.calendarRefs.includes(c.dTag));
-                    const color = cal?.color;
+                    const color = cal?.color || event.sourceColor;
+                    const locked = Boolean(event.readOnly);
                     return (
                       <button
                         key={event.dTag}
-                        draggable
-                        onDragStart={(e) => handleDragStart(e, event)}
-                        onDragEnd={handleDragEnd}
+                        draggable={!locked}
+                        onDragStart={locked ? undefined : (e) => handleDragStart(e, event)}
+                        onDragEnd={locked ? undefined : handleDragEnd}
                         onDragOver={(e) => handleDragOver(e, key)}
                         onDragLeave={handleDragLeave}
-                        onDrop={(e) => handleDrop(e, day)}
+                        onDrop={locked ? undefined : (e) => handleDrop(e, day)}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (consumeLongPress()) return;

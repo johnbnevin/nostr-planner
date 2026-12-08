@@ -117,7 +117,7 @@ export function EventDetailModal({
             {event.title}
           </h2>
           <div className="flex items-center gap-1">
-            {event.seriesId && onExtendSeries && (
+            {event.seriesId && onExtendSeries && !event.readOnly && (
               <button
                 onClick={() => onExtendSeries(event)}
                 className="p-1.5 hover:bg-primary-50 rounded-lg transition-colors"
@@ -130,26 +130,30 @@ export function EventDetailModal({
               <button
                 onClick={() => onDuplicate(event)}
                 className="p-1.5 hover:bg-gray-100 rounded-lg transition-colors"
-                title="Duplicate"
+                title={event.readOnly ? "Copy into my calendar" : "Duplicate"}
               >
                 <Copy className="w-4 h-4 text-gray-500" />
               </button>
             )}
-            <button
-              onClick={() => onEdit(event)}
-              className="p-1.5 hover:bg-gray-100 rounded-lg transition-colors"
-              title="Edit"
-            >
-              <Edit2 className="w-4 h-4 text-gray-500" />
-            </button>
-            <button
-              onClick={handleDelete}
-              disabled={deleting}
-              className="p-1.5 hover:bg-red-50 rounded-lg transition-colors"
-              title="Delete"
-            >
-              <Trash2 className="w-4 h-4 text-red-500" />
-            </button>
+            {!event.readOnly && (
+              <>
+                <button
+                  onClick={() => onEdit(event)}
+                  className="p-1.5 hover:bg-gray-100 rounded-lg transition-colors"
+                  title="Edit"
+                >
+                  <Edit2 className="w-4 h-4 text-gray-500" />
+                </button>
+                <button
+                  onClick={handleDelete}
+                  disabled={deleting}
+                  className="p-1.5 hover:bg-red-50 rounded-lg transition-colors"
+                  title="Delete"
+                >
+                  <Trash2 className="w-4 h-4 text-red-500" />
+                </button>
+              </>
+            )}
             <button
               onClick={onClose}
               className="p-1.5 hover:bg-gray-100 rounded-lg transition-colors"
@@ -161,6 +165,20 @@ export function EventDetailModal({
 
         {deleteError && (
           <div className="mx-4 mt-2 p-2 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg">{deleteError}</div>
+        )}
+
+        {event.readOnly && (
+          <div className="mx-4 mt-2 flex items-start gap-2 p-2.5 bg-gray-50 border border-gray-200 rounded-lg">
+            <Repeat className="w-4 h-4 text-gray-400 mt-0.5 flex-shrink-0" />
+            <p className="text-xs text-gray-600">
+              From the subscribed calendar{" "}
+              <span className="font-medium text-gray-800">
+                {event.sourceName || "external feed"}
+              </span>
+              . It updates automatically and can't be edited here — use the copy
+              button to add your own event.
+            </p>
+          </div>
         )}
 
         <div className="p-4 space-y-3">
@@ -240,13 +258,24 @@ export function EventDetailModal({
             </div>
           )}
 
-          {/* Calendars */}
-          {eventCalendars.length > 0 && (
+          {/* Calendars / subscription source */}
+          {(eventCalendars.length > 0 || event.sourceName) && (
             <div className="flex items-start gap-3">
               <div className="w-5 h-5 flex items-center justify-center mt-0.5">
-                <div className="w-3 h-3 rounded-sm bg-gray-400" />
+                <div
+                  className="w-3 h-3 rounded-sm bg-gray-400"
+                  style={event.sourceColor ? { backgroundColor: event.sourceColor } : undefined}
+                />
               </div>
               <div className="flex flex-wrap gap-1.5">
+                {event.sourceName && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium text-white"
+                    style={{ backgroundColor: event.sourceColor || "#4c6ef5" }}
+                  >
+                    {event.sourceName}
+                  </span>
+                )}
                 {eventCalendars.map((cal) => (
                   <span
                     key={cal.dTag}

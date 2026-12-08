@@ -106,6 +106,12 @@ interface SettingsContextValue {
   getSettings: () => PersistedSettings;
   /** Bulk-restore settings from backup */
   restoreSettings: (s: PersistedSettings) => void;
+  /** Optional CORS proxy for external ICS subscriptions. Most calendar hosts
+   *  (Google, Apple, Outlook) don't send CORS headers, so the browser can't
+   *  fetch them directly. A URL containing `{url}` has the encoded feed URL
+   *  substituted; otherwise the feed URL is appended as `?url=`. */
+  icsProxy: string;
+  setIcsProxy: (v: string) => void;
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
@@ -141,6 +147,8 @@ export interface PersistedSettings {
   primaryRelay?: string;
   /** User's chosen primary Blossom server URL. Undefined falls back to default. */
   primaryBlossom?: string;
+  /** Optional CORS proxy for ICS subscriptions. Empty/undefined = direct fetch. */
+  icsProxy?: string;
   /** @deprecated Removed in v1.16.18. Reading legacy snapshots is fine; the
    *  value is ignored. Every known server is now mirrored to on every save. */
   blossomRedundancy?: number;
@@ -172,6 +180,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [notification, setNotificationState] = useState<NotificationSettings>(DEFAULT_NOTIFY);
   const [primaryRelay, setPrimaryRelayState] = useState<string>(DEFAULT_PRIMARY_RELAY);
   const [primaryBlossom, setPrimaryBlossomState] = useState<string>(DEFAULT_PRIMARY_BLOSSOM);
+  const [icsProxy, setIcsProxyState] = useState<string>("");
 
   // Re-check NIP-44 support whenever the signer changes (login/logout/extension
   // upgrade) or the window regains focus (the user may have installed an extension
@@ -208,6 +217,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       relaySetPrimary(DEFAULT_PRIMARY_RELAY);
       setPrimaryBlossomState(DEFAULT_PRIMARY_BLOSSOM);
       blossomSetPrimary(DEFAULT_PRIMARY_BLOSSOM);
+      setIcsProxyState("");
       /* eslint-enable react-hooks/set-state-in-effect */
       return;
     }
@@ -242,6 +252,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
           : DEFAULT_PRIMARY_BLOSSOM;
         setPrimaryBlossomState(savedBlossom);
         blossomSetPrimary(savedBlossom);
+        setIcsProxyState(typeof parsed.icsProxy === "string" ? parsed.icsProxy : "");
       } else {
         // No saved settings yet — ensure the backup/relay modules are
         // aligned with the defaults the UI is about to display.
@@ -286,6 +297,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         notification: overrides.notification ?? existing.notification ?? DEFAULT_NOTIFY,
         primaryRelay: overrides.primaryRelay ?? existing.primaryRelay,
         primaryBlossom: overrides.primaryBlossom ?? existing.primaryBlossom,
+        icsProxy: overrides.icsProxy ?? existing.icsProxy ?? "",
       };
       lsSet(key, JSON.stringify(data));
       log.debug("settings persisted for", pubkey.slice(0, 8));
@@ -388,6 +400,23 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     [persist, primaryBlossom]
   );
 
+  /** Optional CORS proxy for ICS subscriptions. Empty string disables it. */
+  const setIcsProxy = useCallback(
+    (value: string) => {
+      const trimmed = value.trim();
+      // Accept an empty value (disable), or an absolute http(s) URL, with an
+      // optional {url} placeholder.
+      if (trimmed && !/^https?:\/\//i.test(trimmed)) {
+        log.warn("ignoring invalid ICS proxy URL:", value);
+        return;
+      }
+      if (trimmed === icsProxy) return;
+      setIcsProxyState(trimmed);
+      persist({ icsProxy: trimmed });
+    },
+    [persist, icsProxy]
+  );
+
   /** Snapshot all current settings into a plain object suitable for backup. */
   const getSettings = useCallback((): PersistedSettings => ({
     publicCalendars: [...publicCalendars],
@@ -399,7 +428,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     notification,
     primaryRelay,
     primaryBlossom,
-  }), [publicCalendars, showDaily, showTodo, showLists, savedViewMode, autoBackup, notification, primaryRelay, primaryBlossom]);
+    icsProxy,
+  }), [publicCalendars, showDaily, showTodo, showLists, savedViewMode, autoBackup, notification, primaryRelay, primaryBlossom, icsProxy]);
 
   /** Bulk-restore settings from a backup snapshot. Applies each field and persists. */
   const restoreSettings = useCallback(
@@ -422,6 +452,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         setPrimaryBlossomState(url);
         blossomSetPrimary(url);
       }
+      if (typeof s.icsProxy === "string") {
+        setIcsProxyState(s.icsProxy);
+      }
       // s.blossomRedundancy is intentionally ignored — legacy field, see
       // PersistedSettings doc. The app always mirrors to every server.
       persist({
@@ -434,6 +467,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         notification: s.notification ? { ...DEFAULT_NOTIFY, ...s.notification } : undefined,
         primaryRelay: typeof s.primaryRelay === "string" ? s.primaryRelay : undefined,
         primaryBlossom: typeof s.primaryBlossom === "string" ? s.primaryBlossom : undefined,
+        icsProxy: typeof s.icsProxy === "string" ? s.icsProxy : undefined,
       });
     },
     [persist]
@@ -484,6 +518,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         setPrimaryBlossom,
         getSettings,
         restoreSettings,
+        icsProxy,
+        setIcsProxy,
       }}
     >
       {children}

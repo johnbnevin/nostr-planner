@@ -230,7 +230,7 @@ export function UpcomingView({ onEventClick, onNewEvent }: UpcomingViewProps) {
               <div className="space-y-2 mt-2">
                 {events.map((event) => {
                   const cal = calendars.find((c) => event.calendarRefs.includes(c.dTag));
-                  const color = cal?.color || "#4c6ef5";
+                  const color = cal?.color || event.sourceColor || "#4c6ef5";
 
                   // Grayed when this OCCURRENCE is over: for all-day
                   // events the whole day must have passed; for timed
@@ -278,11 +278,13 @@ export function UpcomingView({ onEventClick, onNewEvent }: UpcomingViewProps) {
                   return (
                     <button
                       key={event.dTag}
-                      draggable
-                      onDragStart={(e) => handleDragStart(e, event)}
-                      onDragEnd={handleDragEnd}
+                      draggable={!event.readOnly}
+                      onDragStart={event.readOnly ? undefined : (e) => handleDragStart(e, event)}
+                      onDragEnd={event.readOnly ? undefined : handleDragEnd}
                       onClick={() => onEventClick(event)}
-                      className={`w-full text-left bg-white border border-gray-200 hover:border-primary-300 hover:shadow-sm rounded-xl p-3 transition-all cursor-grab active:cursor-grabbing ${
+                      className={`w-full text-left bg-white border border-gray-200 hover:border-primary-300 hover:shadow-sm rounded-xl p-3 transition-all ${
+                        event.readOnly ? "" : "cursor-grab active:cursor-grabbing"
+                      } ${
                         isPast ? "opacity-55 hover:opacity-90" : ""
                       }`}
                     >
@@ -337,12 +339,12 @@ export function UpcomingView({ onEventClick, onNewEvent }: UpcomingViewProps) {
                               </p>
                             </div>
                           )}
-                          {cal && (
+                          {(cal || event.sourceName) && (
                             <span
                               className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium text-white mt-2"
                               style={{ backgroundColor: color }}
                             >
-                              {cal.title}
+                              {cal?.title || event.sourceName}
                             </span>
                           )}
                         </div>
