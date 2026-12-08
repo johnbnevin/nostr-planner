@@ -111,8 +111,13 @@ Everything else — UI, encryption, relay logic, backup, sharing, event handling
 
 ```bash
 npm run build
-nsite-cli deploy ./dist
+nsyte deploy ../../dist --config ../../.nsite/config.json
 ```
+
+`nsyte` (not `nsite-cli`, which only supports upload/ls/download) signs with a NIP-46
+bunker from `.nsite/config.json` or a `--sec` value. Its pre-deploy secrets scan flags
+"secret"/"token"/hex strings inside the minified bundle — expected for a build
+artifact; review and pass `--skip-secrets-scan` to proceed.
 
 Each user accesses the app at `<their-npub>.nostr.hu`. Their planner data is isolated by pubkey — no cross-user access.
 
