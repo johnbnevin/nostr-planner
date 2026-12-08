@@ -151,8 +151,13 @@ Anyone can deploy their own instance to their Nostr identity address:
 
 ```bash
 cd apps/planner
-npm run deploy          # builds and deploys via nsite-cli
+npm run deploy          # builds, then uploads via nsyte (nsite config at ../../.nsite/config.json)
 ```
+
+`nsyte` needs a signing secret (`--sec nsec|nbunksec|bunker://…`, or a stored bunker
+connection via `nsyte bunker`). The pre-deploy secrets scan flags words like
+"secret"/"token" inside the minified bundle; for a build artifact that is expected,
+so confirm interactively or pass `--skip-secrets-scan`.
 
 Your planner is then available at `<your-npub>.nostr.hu` (or any NSite-compatible host).
 
