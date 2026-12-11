@@ -211,3 +211,119 @@ describe("subscription properties", () => {
     expect(parseIcalCalendarName(ics)).toBe("US Holidays");
   });
 });
+
+// ── Time hidden in DESCRIPTION ────────────────────────────────────────
+
+describe("time-in-description normalization", () => {
+  it("promotes an all-day event with a time range in DESCRIPTION", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:t1@y",
+      "DTSTART;VALUE=DATE:20260601",
+      "SUMMARY:Meeting",
+      "DESCRIPTION:4:30 pm–5:30 pm — Notes",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.allDay).toBe(false);
+    expect(parsed.start.getHours()).toBe(16);
+    expect(parsed.start.getMinutes()).toBe(30);
+    expect(parsed.end?.getHours()).toBe(17);
+    expect(parsed.description).toBe("Notes");
+  });
+
+  it("promotes a single start time and clears the description", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:t2@y",
+      "DTSTART;VALUE=DATE:20260101",
+      "SUMMARY:Point",
+      "DESCRIPTION:6:00 pm",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.allDay).toBe(false);
+    expect(parsed.start.getHours()).toBe(18);
+    expect(parsed.end).toBeUndefined();
+    expect(parsed.description).toBe("");
+  });
+
+  it("strips an Outlook When/Where preamble and promotes the time", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:t3@y",
+      "DTSTART;VALUE=DATE:20260601",
+      "SUMMARY:Outlook",
+      "DESCRIPTION:When: Monday\\, June 1\\, 2026 9:00 AM-10:00 AM\\nWhere: Room 4\\n\\nNotes",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.allDay).toBe(false);
+    expect(parsed.start.getHours()).toBe(9);
+    expect(parsed.end?.getHours()).toBe(10);
+    expect(parsed.location).toBe("Room 4");
+    expect(parsed.description).toBe("Notes");
+  });
+
+  it("strips the preamble from an already-timed event without changing its times", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:t4@y",
+      "DTSTART:20260601T090000Z",
+      "DTEND:20260601T100000Z",
+      "SUMMARY:Timed",
+      "DESCRIPTION:When: Monday\\, June 1\\, 2026 9:00 AM-10:00 AM\\n\\nNotes",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.allDay).toBe(false);
+    expect(parsed.start.toISOString()).toBe("2026-06-01T09:00:00.000Z");
+    expect(parsed.description).toBe("Notes");
+  });
+
+  it("does not treat prose beginning with a time as a time", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:t5@y",
+      "DTSTART;VALUE=DATE:20260101",
+      "SUMMARY:Prose",
+      "DESCRIPTION:9:00 am is when we usually start",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.allDay).toBe(true);
+    expect(parsed.description).toBe("9:00 am is when we usually start");
+  });
+
+  it("uses X-WR-TIMEZONE to keep promoted times correct across zones", () => {
+    const ics = [
+      "BEGIN:VCALENDAR",
+      "X-WR-TIMEZONE:America/New_York",
+      "BEGIN:VEVENT",
+      "UID:t6@y",
+      "DTSTART;VALUE=DATE:20260601",
+      "SUMMARY:Zoned",
+      "DESCRIPTION:9:00 am–10:00 am",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.start.toISOString()).toBe("2026-06-01T13:00:00.000Z");
+    expect(parsed.end?.toISOString()).toBe("2026-06-01T14:00:00.000Z");
+  });
+
+  it("leaves multi-day all-day events alone", () => {
+    const ics = [
+      "BEGIN:VEVENT",
+      "UID:t7@y",
+      "DTSTART;VALUE=DATE:20260601",
+      "DTEND;VALUE=DATE:20260603",
+      "SUMMARY:Multi",
+      "DESCRIPTION:9:00 am–10:00 am — Notes",
+      "END:VEVENT",
+    ].join("\r\n");
+    const [parsed] = parseIcalFile(ics);
+    expect(parsed.allDay).toBe(true);
+    expect(parsed.description).toBe("9:00 am–10:00 am — Notes");
+  });
+});

@@ -1,4 +1,4 @@
-import { addDays } from "date-fns";
+import { addDays, isSameDay } from "date-fns";
 import type { CalendarEvent, RecurrenceRule } from "./nostr";
 import { toRRule, fromRRule } from "./nostr";
 import { saveFile } from "./fileSave";
@@ -179,10 +179,138 @@ function unescapeIcal(text: string): string {
     .replace(/\\\\/g, "\\");
 }
 
+/** Parse a wall-clock like "4:30 pm" or "9 pm" into 24-hour h/m. */
+function parseClock(text: string): { h: number; m: number } | null {
+  const m = text.trim().match(/^(\d{1,2})(?::(\d{2}))?\s*([ap]m)$/i);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = m[2] ? parseInt(m[2], 10) : 0;
+  const ap = m[3].toLowerCase();
+  if (h < 1 || h > 12 || min > 59) return null;
+  if (ap === "am" && h === 12) h = 0;
+  if (ap === "pm" && h !== 12) h += 12;
+  return { h, m: min };
+}
+
+const TIME_TOKEN = String.raw`\d{1,2}(?::\d{2})?\s*[ap]m`;
+
+/** "4:30 pm–5:30 pm — Notes" → start, end, body. */
+const TIME_RANGE_RE = new RegExp(
+  String.raw`^\s*(${TIME_TOKEN})\s*[–—-]\s*(${TIME_TOKEN})\s*(?:[—–-]\s*|\r?\n|$)([\s\S]*)$`,
+  "i"
+);
+
+/** "6:00 pm — Notes" / "6:00 pm" → start, body. The lookahead stops a range
+ *  without a body separator from being read as a start time plus text. */
+const TIME_SINGLE_RE = new RegExp(
+  String.raw`^\s*(${TIME_TOKEN})\s*(?:[—–-]\s*|\r?\n|$)(?!${TIME_TOKEN})([\s\S]*)$`,
+  "i"
+);
+
+/** Resolve a wall-clock on the event's calendar date. A calendar-level
+ *  X-WR-TIMEZONE keeps promoted times correct for subscribers in other zones;
+ *  without one, fall back to the importer's local zone. */
+function promotedDate(
+  base: Date,
+  clock: { h: number; m: number },
+  tzid: string | undefined,
+  dayOffset: number
+): Date {
+  const y = base.getFullYear();
+  const mo = base.getMonth();
+  const d = base.getDate() + dayOffset;
+  if (tzid) {
+    const zoned = zonedWallClockToUtc(y, mo, d, clock.h, clock.m, 0, tzid);
+    if (zoned) return zoned;
+  }
+  return new Date(y, mo, d, clock.h, clock.m, 0);
+}
+
+/**
+ * Normalize descriptions that carry timing text, and promote all-day events
+ * whose description starts with a real time.
+ *
+ * Many real-world exporters put the time in DESCRIPTION instead of
+ * DTSTART/DTEND:
+ *   - Outlook/Exchange: "When: Monday, June 1, 2026 9:00 AM-10:00 AM\n
+ *     Where: Room 4\n\nNotes"
+ *   - adpmo.com's old feed: "4:30 pm–5:30 pm — Notes" (or just "6:00 pm")
+ *
+ * The time/where preamble is stripped from the stored description; if the
+ * event is a single-day all-day event with no structured time, the parsed
+ * time promotes it to a timed event. Do not touch multi-day all-day events,
+ * or descriptions where the "time" is just prose ("9:00 am is when...").
+ */
+function applyDescriptionTime(evt: ParsedIcalEvent, calTzid?: string): ParsedIcalEvent {
+  let description = evt.description;
+  let location = evt.location;
+  let start = evt.start;
+  let end = evt.end;
+  let allDay = evt.allDay;
+
+  // 1. Outlook/Exchange preamble.
+  let whenTimes: { start: { h: number; m: number }; end?: { h: number; m: number } } | null = null;
+  const when = description.match(/^\s*When:\s*([^\n]*)(?:\r?\n|$)/i);
+  if (when) {
+    const times = when[1].match(
+      new RegExp(String.raw`(${TIME_TOKEN})(?:\s*[–—-]\s*(${TIME_TOKEN}))?`, "i")
+    );
+    const startClock = times ? parseClock(times[1]) : null;
+    if (times && startClock) {
+      whenTimes = {
+        start: startClock,
+        end: times[2] ? parseClock(times[2]) ?? undefined : undefined,
+      };
+      description = description.slice(when[0].length);
+      const where = description.match(/^\s*Where:\s*([^\n]*)(?:\r?\n|$)/i);
+      if (where) {
+        if (!location) location = where[1].trim();
+        description = description.slice(where[0].length);
+      }
+      description = description.replace(/^(?:\r?\n)+/, "");
+    }
+  }
+
+  const singleDay = !evt.end || isSameDay(evt.start, evt.end);
+
+  // 2. A bare time at the front of the description.
+  if (allDay && singleDay) {
+    const range = description.match(TIME_RANGE_RE);
+    const single = range ? null : description.match(TIME_SINGLE_RE);
+    const match = range ?? single;
+    if (match) {
+      const startClock = parseClock(match[1]);
+      const endClock = range && match[2] ? parseClock(match[2]) : null;
+      if (startClock) {
+        start = promotedDate(evt.start, startClock, calTzid, 0);
+        end = endClock ? promotedDate(evt.start, endClock, calTzid, 0) : undefined;
+        if (end && end.getTime() <= start.getTime()) {
+          end = promotedDate(evt.start, endClock!, calTzid, 1);
+        }
+        allDay = false;
+        description = ((range ? match[3] : match[2]) ?? "").trim();
+      }
+    }
+  }
+
+  // 3. The Outlook When: line supplied the only structured time.
+  if (allDay && singleDay && whenTimes) {
+    start = promotedDate(evt.start, whenTimes.start, calTzid, 0);
+    end = whenTimes.end ? promotedDate(evt.start, whenTimes.end, calTzid, 0) : undefined;
+    if (end && end.getTime() <= start.getTime() && whenTimes.end) {
+      end = promotedDate(evt.start, whenTimes.end, calTzid, 1);
+    }
+    allDay = false;
+  }
+
+  return { ...evt, description, location, start, end, allDay };
+}
+
 export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
   const events: ParsedIcalEvent[] = [];
   // Unfold continuation lines (lines starting with space or tab per RFC 5545 §3.1)
   const unfolded = icalText.replace(/\r?\n[ \t]/g, "");
+  const calTzid = unfolded.match(/^X-WR-TIMEZONE:(.+)$/im)?.[1]?.trim().replace(/^"|"$/g, "");
   const lines = unfolded.split(/\r?\n/);
 
   let inEvent = false;
@@ -219,7 +347,7 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
             : new Date(current.start.getTime() + currentDurationMs);
         }
         if (end && end.getTime() < current.start.getTime()) end = undefined;
-        events.push({
+        const evt: ParsedIcalEvent = {
           title: current.title,
           description: current.description || "",
           location: current.location,
@@ -235,7 +363,8 @@ export function parseIcalFile(icalText: string): ParsedIcalEvent[] {
           recurrenceId: current.recurrenceId,
           status: current.status,
           cancelled: current.cancelled ?? current.status === "CANCELLED",
-        });
+        };
+        events.push(applyDescriptionTime(evt, calTzid));
       }
       continue;
     }
