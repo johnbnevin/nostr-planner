@@ -17,8 +17,10 @@ import {
   MailPlus,
   RefreshCw,
   Rss,
+  Eraser,
 } from "lucide-react";
 import { nip19 } from "nostr-tools";
+import { format } from "date-fns";
 import { useNostr } from "../contexts/NostrContext";
 import { useCalendar } from "../contexts/CalendarContext";
 import { useSharing } from "../contexts/SharingContext";
@@ -26,8 +28,27 @@ import { useSettings } from "../contexts/SettingsContext";
 import { CALENDAR_COLORS } from "../lib/nostr";import { isNip44Available } from "../lib/crypto";
 import { downloadIcalFile, parseIcalFile } from "../lib/ical";
 import type { ParsedIcalEvent } from "../lib/ical";
+import type { CalendarSubscription } from "../lib/subscriptions";
 import { HashtagManagerModal } from "./HashtagManagerModal";
 import { useModalA11y } from "../hooks/useModalA11y";
+
+// Feeds like the old adpmo.com export put the time at the front of the
+// description ("4:30 pm–5:30 pm — Notes", or just "6:00 pm") and emitted
+// every event as all-day. Detect exactly that shape so the subscription
+// cleanup only removes real imported copies, never ordinary all-day events
+// that happen to share a title.
+const IMPORTED_TIME_PREFIX = /^\s*\d{1,2}:\d{2}\s*[ap]m\b/i;
+
+function importedTimeDescription(content: string): string | null {
+  let text = content;
+  try {
+    const parsed = JSON.parse(content);
+    if (parsed && typeof parsed.description === "string") text = parsed.description;
+  } catch {
+    // Plain-text description.
+  }
+  return IMPORTED_TIME_PREFIX.test(text) ? text : null;
+}
 
 /** @see {@link Sidebar} */
 interface SidebarProps {
@@ -317,6 +338,8 @@ function SidebarContent({
     unsubscribeFromCalendar,
     toggleSubscription,
     refreshSubscription,
+    events,
+    deleteEvent,
   } = useCalendar();
   const { icsProxy } = useSettings();
   const [subsExpanded, setSubsExpanded] = useState(true);
@@ -325,6 +348,8 @@ function SidebarContent({
   const [subBusy, setSubBusy] = useState(false);
   const [subError, setSubError] = useState("");
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+  const [cleaningSubId, setCleaningSubId] = useState<string | null>(null);
+  const [subNotice, setSubNotice] = useState("");
 
   const handleSubscribe = async () => {
     const url = subUrl.trim();
@@ -352,6 +377,65 @@ function SidebarContent({
     } finally {
       setRefreshingSubId(null);
     }
+  };
+
+  /**
+   * Remove local events that were imported from a feed before it started
+   * emitting real DTSTART/DTEND values (time at the front of the description,
+   * all-day). Only events that (a) look like that old import shape and
+   * (b) match a current event from the same feed by title+date are touched.
+   */
+  const handleCleanupImports = async (sub: CalendarSubscription) => {
+    if (cleaningSubId) return;
+    setSubNotice("");
+    if (!sub.enabled) {
+      setSubNotice(`Enable "${sub.name}" first.`);
+      return;
+    }
+    const feedEvents = filteredEvents.filter(
+      (e) => e.readOnly && e.sourceId === sub.id
+    );
+    if (feedEvents.length === 0) {
+      setSubNotice(`Refresh "${sub.name}" first so its events are loaded.`);
+      return;
+    }
+
+    const dayKey = (title: string, start: Date) =>
+      `${title.trim().toLowerCase()}|${format(start, "yyyy-MM-dd")}`;
+    const feedKeys = new Set(feedEvents.map((e) => dayKey(e.title, e.start)));
+    const duplicates = events.filter(
+      (e) =>
+        !e.readOnly &&
+        e.allDay &&
+        importedTimeDescription(e.content) !== null &&
+        feedKeys.has(dayKey(e.title, e.start))
+    );
+
+    if (duplicates.length === 0) {
+      setSubNotice(`No imported copies of "${sub.name}" found.`);
+      return;
+    }
+
+    const ok = confirm(
+      `Remove ${duplicates.length} imported cop${duplicates.length === 1 ? "y" : "ies"} of "${sub.name}" events? The subscribed feed stays.`
+    );
+    if (!ok) return;
+
+    setCleaningSubId(sub.id);
+    let removed = 0;
+    for (const event of duplicates) {
+      setSubNotice(`Removing ${removed + 1} of ${duplicates.length}…`);
+      try {
+        await deleteEvent(event);
+        removed++;
+      } catch {
+        // Keep going; the final notice reports how many were removed.
+      }
+    }
+    setCleaningSubId(null);
+    setSubNotice(
+      `Removed ${removed} imported cop${removed === 1 ? "y" : "ies"}.`
+    );
   };
 
   const handleCreateCalendar = async () => {
@@ -766,6 +850,16 @@ function SidebarContent({
                     </div>
                     <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-all flex-shrink-0">
                       <button
+                        onClick={() => void handleCleanupImports(sub)}
+                        disabled={cleaningSubId === sub.id}
+                        className="p-0.5 text-gray-400 hover:text-amber-600 disabled:opacity-50"
+                        title="Remove imported copies of this feed"
+                      >
+                        <Eraser
+                          className={`w-3 h-3 ${cleaningSubId === sub.id ? "animate-pulse" : ""}`}
+                        />
+                      </button>
+                      <button
                         onClick={() => void handleRefreshSub(sub.id)}
                         disabled={refreshingSubId === sub.id}
                         className="p-0.5 text-gray-400 hover:text-primary-600 disabled:opacity-50"
@@ -786,6 +880,12 @@ function SidebarContent({
                   </div>
                 </div>
               ))}
+
+              {subNotice && (
+                <p className="px-2 pt-1 text-[11px] text-gray-500 leading-snug">
+                  {subNotice}
+                </p>
+              )}
 
               {showAddSub ? (
                 <div className="pl-5 mt-2">
